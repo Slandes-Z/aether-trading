@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildPortableEnv } from './build.mjs';
 
 export const EXPECTED_FLOORS_SHA256 =
-  'e7744772c24784a921ab49237e60b680d59111d4db9eda4d8a6ed1709f9f16af';
+  '0556452dab9cab0b6a0e6a2993675950b6a4b5caa1cb4ab6703ce1f9833b2670';
 export const BAR_MAGIC = 'V9BARS01';
 export const BAR_HEADER_BYTES = 64;
 export const BAR_RECORD_BYTES = 64;
@@ -2478,12 +2478,13 @@ async function verifyItem7(ctx) {
   const diskCfg = JSON.parse(fs.readFileSync(path.join(rootDir, 'config', 'v9.json'), 'utf8'));
   const template = JSON.parse(fs.readFileSync(path.join(rootDir, 'config', 'v9.local.example.json'), 'utf8'));
   const safeDefault = [diskCfg, template].every(cfg =>
-    cfg.autonomous?.executionMode === 'paused' && cfg.account?.uid === '' && cfg.web?.listenAddr === '127.0.0.1:3888');
+    cfg.autonomous?.executionMode === 'paused' && cfg.autonomous.allowDynamicEntries === false &&
+    cfg.account?.uid === '' && cfg.web?.listenAddr === '127.0.0.1:3888');
   addCheck(
     7,
     'PUBLIC_CONFIG_SAFE_DEFAULTS',
     safeDefault,
-    'Both public templates must be paused with an empty UID and loopback-only dashboard.',
+    'Both public templates must be paused with dynamic entries disabled, an empty UID and a loopback-only dashboard.',
   );
 
   if (flags.liveOkx === true && !flags.skipLiveOkx) {

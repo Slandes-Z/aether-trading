@@ -79,11 +79,11 @@ func TestImmediateAnomalyWakeDetection(t *testing.T) {
 		},
 	}
 
-	if trig, desc, _ := p.detectMarketAnomalyLocked(t0, baseQuotes); trig {
-		t.Fatalf("expected calm baseline not to trigger anomaly, got %s", desc)
+	if trig, desc, _, wakes := p.detectMarketAnomalyLocked(t0, "2026-12-22T09:00:00.000Z", baseQuotes); trig || len(wakes) != 0 {
+		t.Fatalf("expected calm baseline not to trigger anomaly, got %s wakes=%d", desc, len(wakes))
 	}
 
-	// 1) +2.1% 15m price move on BTC triggers immediate anomaly wake
+	// 1) +2.1% 15m price move on BTC triggers immediate anomaly scan + HIGH MARKET_ANOMALY wake event
 	spikeQuotes := map[string]contracts.LiveQuote{
 		"BTC-USDT-SWAP": {
 			InstId:       "BTC-USDT-SWAP",
@@ -95,13 +95,15 @@ func TestImmediateAnomalyWakeDetection(t *testing.T) {
 		},
 		"ETH-USDT-SWAP": baseQuotes["ETH-USDT-SWAP"],
 	}
-	if trig, desc, _ := p.detectMarketAnomalyLocked(t0+2000, spikeQuotes); !trig {
+	if trig, desc, _, wakes := p.detectMarketAnomalyLocked(t0+2000, "2026-12-22T09:00:02.000Z", spikeQuotes); !trig {
 		t.Fatalf("expected +2.1%% 15m BTC move to trigger immediate anomaly wake")
 	} else if desc == "" {
 		t.Fatalf("expected non-empty anomaly description")
+	} else if len(wakes) != 1 || wakes[0].Kind != "MARKET_ANOMALY" || wakes[0].Priority != "HIGH" || wakes[0].InstId != "BTC-USDT-SWAP" {
+		t.Fatalf("expected 1 HIGH MARKET_ANOMALY wake for BTC-USDT-SWAP, got %+v", wakes)
 	}
 
-	// 2) Extreme L2 orderbook imbalance (>= 0.72) on ETH triggers immediate anomaly wake even while BTC is on cooldown
+	// 2) Extreme L2 orderbook imbalance (>= 0.72) on ETH triggers internal scan without emitting MARKET_ANOMALY spam
 	l2Quotes := map[string]contracts.LiveQuote{
 		"BTC-USDT-SWAP": spikeQuotes["BTC-USDT-SWAP"],
 		"ETH-USDT-SWAP": {
@@ -113,8 +115,45 @@ func TestImmediateAnomalyWakeDetection(t *testing.T) {
 			MarkPx:       3000,
 		},
 	}
-	if trig, _, _ := p.detectMarketAnomalyLocked(t0+4000, l2Quotes); !trig {
-		t.Fatalf("expected ETH L2 book imbalance 0.80 to trigger immediate anomaly wake")
+	if trig, _, _, wakes := p.detectMarketAnomalyLocked(t0+4000, "2026-12-22T09:00:04.000Z", l2Quotes); !trig {
+		t.Fatalf("expected ETH L2 book imbalance 0.80 to trigger immediate anomaly scan")
+	} else if len(wakes) != 0 {
+		t.Fatalf("expected L2-only imbalance + cooled-down BTC not to emit MARKET_ANOMALY wakes, got %+v", wakes)
+	}
+
+	// 3) Gradual multi-hour >=4.0% 24h drop (e.g. pre-market semi selloff) emits HIGH MARKET_ANOMALY, deduplicates on steady price, and re-alerts if drop extends >=1.5% further
+	nvdaDropQuotes := map[string]contracts.LiveQuote{
+		"NVDA-USDT-SWAP": {
+			InstId:  "NVDA-USDT-SWAP",
+			Open24h: 145.0,
+			MarkPx:  138.6, // -4.41% from Open24h
+		},
+	}
+	trig, desc, _, wakes := p.detectMarketAnomalyLocked(t0+6000, "2026-12-22T09:00:06.000Z", nvdaDropQuotes)
+	if !trig || desc == "" || len(wakes) != 1 || wakes[0].Kind != "MARKET_ANOMALY" || wakes[0].InstId != "NVDA-USDT-SWAP" {
+		t.Fatalf("expected -4.41%% 24h NVDA drop to trigger anomaly & MARKET_ANOMALY wake, got trig=%v desc=%q wakes=%+v", trig, desc, wakes)
+	}
+	// Steady -4.5% within 30m cooldown should not spam
+	nvdaSteady := map[string]contracts.LiveQuote{
+		"NVDA-USDT-SWAP": {
+			InstId:  "NVDA-USDT-SWAP",
+			Open24h: 145.0,
+			MarkPx:  138.45, // -4.52% (only +0.11% further)
+		},
+	}
+	if _, _, _, wakesSteady := p.detectMarketAnomalyLocked(t0+25000, "2026-12-22T09:00:25.000Z", nvdaSteady); len(wakesSteady) != 0 {
+		t.Fatalf("expected steady -4.52%% NVDA drop within cooldown not to re-alert, got %+v", wakesSteady)
+	}
+	// Extending drop by >=1.5% further (-4.41% -> -6.10%) should re-alert immediately
+	nvdaWorse := map[string]contracts.LiveQuote{
+		"NVDA-USDT-SWAP": {
+			InstId:  "NVDA-USDT-SWAP",
+			Open24h: 145.0,
+			MarkPx:  136.15, // -6.10% (-1.69% deeper)
+		},
+	}
+	if trigW, _, _, wakesW := p.detectMarketAnomalyLocked(t0+45000, "2026-12-22T09:00:45.000Z", nvdaWorse); !trigW || len(wakesW) != 1 {
+		t.Fatalf("expected -6.10%% extended NVDA drop to re-alert immediately, got trig=%v wakes=%+v", trigW, wakesW)
 	}
 }
 

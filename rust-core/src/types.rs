@@ -1,6 +1,6 @@
 //! Frozen core contracts, 24-instrument specifications, and Immutable Floor constants for AETHER-V9.
 
-pub const EXPECTED_FLOORS_SHA256: &str = "e7744772c24784a921ab49237e60b680d59111d4db9eda4d8a6ed1709f9f16af";
+pub const EXPECTED_FLOORS_SHA256: &str = "0556452dab9cab0b6a0e6a2993675950b6a4b5caa1cb4ab6703ce1f9833b2670";
 pub const DEFAULT_OKX_PROFILE: &str = "sandbox";
 
 // Four Immutable Anti-Liquidation Floors (mirrors scripts/immutable_floors.mjs byte-for-byte)
@@ -110,6 +110,15 @@ impl AssetGroup {
             AssetGroup::Metals => "METALS",
         }
     }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "CRYPTO" | "1" => Some(AssetGroup::Crypto),
+            "US_EQUITY" | "STOCK" | "EQUITY" | "3" => Some(AssetGroup::UsEquity),
+            "METALS" | "COMMODITY" | "4" => Some(AssetGroup::Metals),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,9 +142,21 @@ impl ClusterId {
             ClusterId::Metals => "METALS",
         }
     }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "CRYPTO_MAJOR" => Some(ClusterId::CryptoMajor),
+            "CRYPTO_EQUITY" => Some(ClusterId::CryptoEquity),
+            "AI_SEMI" => Some(ClusterId::AiSemi),
+            "MEGA_TECH" => Some(ClusterId::MegaTech),
+            "US_INDEX" => Some(ClusterId::UsIndex),
+            "METALS" => Some(ClusterId::Metals),
+            _ => None,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InstrumentSpec {
     pub idx: usize,
     pub inst_id: &'static str,
@@ -179,8 +200,243 @@ pub const ACTIVE_SWAPS: [InstrumentSpec; NUM_ACTIVE_SWAPS] = [
     InstrumentSpec { idx: 23, inst_id: "COIN-USDT-SWAP",  base: "COIN",  group: AssetGroup::UsEquity, cluster: ClusterId::CryptoEquity, is_crypto_beta: true,  ct_val: 1.0,   lot_sz: 0.01, min_sz: 0.01, tick_sz: 0.01,    max_lever: 5 },
 ];
 
+pub fn is_leveraged_etf_base(base: &str) -> bool {
+    let b = base.trim().to_ascii_uppercase();
+    if matches!(
+        b.as_str(),
+        "TQQQ"
+            | "SQQQ"
+            | "SOXL"
+            | "SOXS"
+            | "NVDL"
+            | "NVDS"
+            | "TSLL"
+            | "TSLS"
+            | "MSTU"
+            | "MSTZ"
+            | "AMDL"
+            | "CONL"
+            | "UVXY"
+            | "SVXY"
+            | "TMF"
+            | "TMV"
+            | "KORU"
+            | "LABU"
+            | "LABD"
+            | "YINN"
+            | "YANG"
+            | "BOIL"
+            | "KOLD"
+            | "ANDD"
+            | "ANUU"
+            | "INTW"
+    ) {
+        return true;
+    }
+    b.starts_with("CSOP")
+        && (b.ends_with("2L") || b.ends_with("2S") || b.ends_with("3L") || b.ends_with("3S"))
+}
+
+const MAX_DYNAMIC_SWAPS_REGISTRY: usize = 1024;
+
+// Tests sharing this process-wide registry must serialize fixture changes.
+#[cfg(test)]
+pub static DYNAMIC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Default)]
+struct DynamicSwapRegistry {
+    specs: Vec<&'static InstrumentSpec>,
+    active_ids: Vec<&'static str>,
+    active_until_ms: i64,
+}
+
+fn dynamic_registry() -> &'static std::sync::RwLock<DynamicSwapRegistry> {
+    static REG: std::sync::OnceLock<std::sync::RwLock<DynamicSwapRegistry>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::RwLock::new(DynamicSwapRegistry::default()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn register_dynamic_instrument(
+    raw_inst_id: &str,
+    raw_base: &str,
+    group: AssetGroup,
+    cluster: ClusterId,
+    is_crypto_beta: bool,
+    ct_val: f64,
+    lot_sz: f64,
+    min_sz: f64,
+    tick_sz: f64,
+    max_lever: u32,
+) -> Option<&'static InstrumentSpec> {
+    let inst_up = raw_inst_id.trim().to_ascii_uppercase();
+    let derived_base = inst_up.strip_suffix("-USDT-SWAP")?;
+    let base_up = if raw_base.trim().is_empty() {
+        derived_base.to_string()
+    } else {
+        raw_base.trim().to_ascii_uppercase()
+    };
+    if base_up.is_empty()
+        || base_up != derived_base
+        || !base_up.chars().all(|c| c.is_alphanumeric() || c == '_')
+        || is_leveraged_etf_base(&base_up)
+        || max_lever == 0
+        || (group == AssetGroup::Crypto && !is_crypto_beta)
+    {
+        return None;
+    }
+    if !ct_val.is_finite()
+        || ct_val <= 0.0
+        || !lot_sz.is_finite()
+        || lot_sz <= 0.0
+        || !min_sz.is_finite()
+        || min_sz <= 0.0
+        || !tick_sz.is_finite()
+        || tick_sz <= 0.0
+    {
+        return None;
+    }
+    if let Some(core) = ACTIVE_SWAPS
+        .iter()
+        .find(|s| s.inst_id == inst_up || s.base == base_up)
+    {
+        return Some(core);
+    }
+
+    let capped_lev = max_lever.clamp(1, MAX_STANDARD_LEVERAGE);
+    let mut guard = match dynamic_registry().write() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+
+    if let Some(pos) = guard
+        .specs
+        .iter()
+        .position(|s| s.inst_id == inst_up || s.base == base_up)
+    {
+        let existing = guard.specs[pos];
+        let spec_ref = if (existing.ct_val - ct_val).abs() <= 1e-12
+            && (existing.lot_sz - lot_sz).abs() <= 1e-12
+            && (existing.min_sz - min_sz).abs() <= 1e-12
+            && (existing.tick_sz - tick_sz).abs() <= 1e-12
+            && existing.max_lever == capped_lev
+            && existing.group == group
+            && existing.cluster == cluster
+            && existing.is_crypto_beta == is_crypto_beta
+        {
+            existing
+        } else {
+            let updated: &'static InstrumentSpec = Box::leak(Box::new(InstrumentSpec {
+                idx: existing.idx,
+                inst_id: existing.inst_id,
+                base: existing.base,
+                group,
+                cluster,
+                is_crypto_beta,
+                ct_val,
+                lot_sz,
+                min_sz,
+                tick_sz,
+                max_lever: capped_lev,
+            }));
+            guard.specs[pos] = updated;
+            updated
+        };
+        return Some(spec_ref);
+    }
+
+    if guard.specs.len() >= MAX_DYNAMIC_SWAPS_REGISTRY {
+        return None;
+    }
+
+    let idx = NUM_ACTIVE_SWAPS + guard.specs.len();
+    let leaked_inst: &'static str = Box::leak(inst_up.into_boxed_str());
+    let leaked_base: &'static str = Box::leak(base_up.into_boxed_str());
+    let leaked_spec: &'static InstrumentSpec = Box::leak(Box::new(InstrumentSpec {
+        idx,
+        inst_id: leaked_inst,
+        base: leaked_base,
+        group,
+        cluster,
+        is_crypto_beta,
+        ct_val,
+        lot_sz,
+        min_sz,
+        tick_sz,
+        max_lever: capped_lev,
+    }));
+    guard.specs.push(leaked_spec);
+    Some(leaked_spec)
+}
+
+// Keeping a spec for valuation and exits does not make it eligible for a new position.
+pub fn replace_active_dynamic_ids(ids: Vec<&'static str>, active_until_ms: i64) {
+    let mut guard = dynamic_registry().write().unwrap_or_else(|p| p.into_inner());
+    guard.active_ids = ids;
+    guard.active_until_ms = active_until_ms;
+}
+
+pub fn all_dynamic_instruments() -> Vec<&'static InstrumentSpec> {
+    let guard = match dynamic_registry().read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.specs.clone()
+}
+
+pub fn active_dynamic_instruments() -> Vec<&'static InstrumentSpec> {
+    let guard = match dynamic_registry().read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard
+        .specs
+        .iter()
+        .copied()
+        .filter(|s| guard.active_ids.contains(&s.inst_id))
+        .collect()
+}
+
 pub fn find_instrument(inst_id: &str) -> Option<&'static InstrumentSpec> {
-    ACTIVE_SWAPS.iter().find(|s| s.inst_id == inst_id || s.base == inst_id)
+    let trimmed = inst_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(s) = ACTIVE_SWAPS
+        .iter()
+        .find(|s| s.inst_id == trimmed || s.base == trimmed)
+    {
+        return Some(s);
+    }
+    let up = trimmed.to_ascii_uppercase();
+    if let Some(s) = ACTIVE_SWAPS
+        .iter()
+        .find(|s| s.inst_id == up || s.base == up)
+    {
+        return Some(s);
+    }
+    let guard = match dynamic_registry().read() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard
+        .specs
+        .iter()
+        .copied()
+        .find(|s| s.inst_id == up || s.base == up)
+}
+
+pub fn is_entry_eligible(spec: &InstrumentSpec) -> bool {
+    if spec.idx < NUM_ACTIVE_SWAPS {
+        return ACTIVE_SWAPS[spec.idx] == *spec;
+    }
+    let guard = dynamic_registry().read().unwrap_or_else(|p| p.into_inner());
+    // Use the local clock, never a timestamp chosen by the RPC caller.
+    let now = crate::rpc::now_epoch_ms();
+    now > 0
+        && now <= guard.active_until_ms
+        && guard.active_ids.contains(&spec.inst_id)
+        && guard.specs.get(spec.idx - NUM_ACTIVE_SWAPS).copied() == Some(spec)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

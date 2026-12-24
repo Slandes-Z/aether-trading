@@ -52,7 +52,7 @@ export const DEFAULT_MMR_PROXY = 0.006;
 // Hard Risk Ceilings from Section 2.1–2.3 & scripts/immutable_floors.mjs (Zero Relaxation, 0% Positive Overage!)
 export const ULP_EPS = 1e-9; // IEEE-754 floating-point rounding ULP only (0% positive budget overage)
 export const HARD_CAPS = Object.freeze({
-  expectedFloorsSha256: 'e7744772c24784a921ab49237e60b680d59111d4db9eda4d8a6ed1709f9f16af',
+  expectedFloorsSha256: '0556452dab9cab0b6a0e6a2993675950b6a4b5caa1cb4ab6703ce1f9833b2670',
   routineRiskCapPct: 0.030,
   aplusRiskCapPct: 0.045,
   ddTier1Pct: 8.0,

@@ -1,7 +1,7 @@
 package contracts
 
 const (
-	ExpectedFloorsSha256 = "e7744772c24784a921ab49237e60b680d59111d4db9eda4d8a6ed1709f9f16af"
+	ExpectedFloorsSha256 = "0556452dab9cab0b6a0e6a2993675950b6a4b5caa1cb4ab6703ce1f9833b2670"
 	DefaultOkxProfile    = "sandbox"
 	SandboxProfile       = DefaultOkxProfile
 	DefaultAccountLabel  = "sandbox"
@@ -54,6 +54,7 @@ type V9Config struct {
 	} `json:"trading"`
 	Autonomous struct {
 		ExecutionMode                string  `json:"executionMode"` // "paused" | "sim" | "live"
+		AllowDynamicEntries          bool    `json:"allowDynamicEntries"`
 		ExecutionModeNote            string  `json:"executionModeNote,omitempty"`
 		AutoExecuteEntries           bool    `json:"autoExecuteEntries"`
 		SimSplitSlChildren           int     `json:"simSplitSlChildren,omitempty"`

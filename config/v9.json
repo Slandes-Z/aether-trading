@@ -22,6 +22,7 @@
   },
   "autonomous": {
     "executionMode": "paused",
+    "allowDynamicEntries": false,
     "executionModeNote": "Keep 'paused' by default (0 live orders); use 'sim' for headless mock closed-loop tests; switch to 'live' in config/v9.local.json when starting live trading.",
     "autoExecuteEntries": true,
     "usOpenEntryScanIntervalSec": 60,

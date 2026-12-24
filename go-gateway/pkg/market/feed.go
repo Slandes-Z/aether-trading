@@ -107,7 +107,18 @@ func instrumentCtVal(instId string) float64 {
 	if v, ok := ctValByInstId[instId]; ok && v > 0 {
 		return v
 	}
+	if sp, ok := contracts.LookupDynamicInstrument(instId); ok && sp.CtVal > 0 {
+		return sp.CtVal
+	}
 	return 1.0
+}
+
+func isTrackedOrRegisteredSwap(instId string) bool {
+	if activeSwapSet[instId] {
+		return true
+	}
+	_, ok := contracts.LookupDynamicInstrument(instId)
+	return ok
 }
 
 func normalizeSwapInstId(sym string) string {
@@ -121,6 +132,9 @@ func normalizeSwapInstId(sym string) string {
 	candidate := s + "-USDT-SWAP"
 	if activeSwapSet[candidate] {
 		return candidate
+	}
+	if sp, ok := contracts.LookupDynamicInstrument(s); ok {
+		return sp.InstId
 	}
 	return ""
 }
@@ -204,11 +218,34 @@ type Feed struct {
 	last15mSyncMs  map[string]int64
 	lastFundSyncMs map[string]int64
 
-	candleSyncMu sync.Mutex
-	persistMu    sync.Mutex
-	lastWsBookMs atomic.Int64
-	lastWsTickMs atomic.Int64
-	bookRoundIdx atomic.Uint64
+	candleSyncMu    sync.Mutex
+	persistMu       sync.Mutex
+	lastWsBookMs    atomic.Int64
+	lastWsTickMs    atomic.Int64
+	bookRoundIdx    atomic.Uint64
+	hydrateInFlight atomic.Bool
+	radar           *exchangeRadarState
+	onCandlesSynced func(context.Context, int)
+}
+
+// SetOnCandlesSynced registers an optional callback invoked whenever background
+// SyncIncrementalCandles persists updated bar files (e.g., to notify v9-kernel ReloadBars).
+func (f *Feed) SetOnCandlesSynced(fn func(context.Context, int)) {
+	f.mu.Lock()
+	f.onCandlesSynced = fn
+	f.mu.Unlock()
+}
+
+func (f *Feed) notifyCandlesSynced(ctx context.Context, updated int) {
+	if updated <= 0 {
+		return
+	}
+	f.mu.RLock()
+	cb := f.onCandlesSynced
+	f.mu.RUnlock()
+	if cb != nil {
+		cb(ctx, updated)
+	}
 }
 
 func resolvePath(rootDir, relOrAbs, fallbackRel string) string {
@@ -292,6 +329,7 @@ func NewFeed(rootDir string, cfg *contracts.V9Config) *Feed {
 		hydrated15m:    make(map[string]bool, len(contracts.ActiveSwaps24)),
 		last15mSyncMs:  make(map[string]int64, len(contracts.ActiveSwaps24)),
 		lastFundSyncMs: make(map[string]int64, len(contracts.ActiveSwaps24)),
+		radar:          newExchangeRadarState(),
 	}
 }
 
@@ -333,6 +371,8 @@ func parseStrInt64(s string) int64 {
 // and seeds quotes/intel from legacy state/live_snapshot.json & memory/intel_latest.json if present.
 func (f *Feed) BootstrapFromDisk() error {
 	nowMs := time.Now().UnixMilli()
+	_ = contracts.LoadDynamicInstrumentsFile(f.dynamicInstrumentsPath())
+	tracked := f.trackedSwaps()
 
 	// 1. Seed initial quotes from legacy state/live_snapshot.json if available.
 	seededQuotes := make(map[string]contracts.LiveQuote, len(contracts.ActiveSwaps24))
@@ -403,7 +443,7 @@ func (f *Feed) BootstrapFromDisk() error {
 		if jerr := json.Unmarshal(lmBytes, &lm); jerr == nil {
 			liveMarketUpdatedMs = lm.UpdatedAtMs
 			for id, q := range lm.Quotes {
-				if !activeSwapSet[id] {
+				if !isTrackedOrRegisteredSwap(id) {
 					continue
 				}
 				prev, exists := seededQuotes[id]
@@ -434,9 +474,9 @@ func (f *Feed) BootstrapFromDisk() error {
 		}
 	}
 
-	// 4. Load existing data/v9/bars/<ID>_{15m,1H,4H}.bin files.
-	loadedBars := make(map[string][]contracts.BarRecord, len(contracts.ActiveSwaps24)*len(allTimeframes))
-	for _, id := range contracts.ActiveSwaps24 {
+	// 4. Load existing data/v9/bars/<ID>_{15m,1H,4H}.bin files across Core-24 + active dynamic swaps.
+	loadedBars := make(map[string][]contracts.BarRecord, len(tracked)*len(allTimeframes))
+	for _, id := range tracked {
 		for _, tf := range allTimeframes {
 			p := f.barFilePath(id, tf.bar)
 			_, recs, err := ReadBarsBin(p)
@@ -659,18 +699,9 @@ func computeBookDepth5(instId string, bids, asks [][]string) (bid1, bidSz1, ask1
 	return
 }
 
-// syncBatchTickersAndMarks performs 2 batch calls covering all 24 ActiveSwaps24 in <150ms.
+// syncBatchTickersAndMarks performs 2 batch calls covering all ~558 OKX SWAPs in <150ms,
+// feeds the full-exchange momentum/liquidity radar, and updates quotes for Core-24 + active dynamic swaps.
 func (f *Feed) syncBatchTickersAndMarks(ctx context.Context) error {
-	type tickerRow struct {
-		InstId  string `json:"instId"`
-		Last    string `json:"last"`
-		AskPx   string `json:"askPx"`
-		AskSz   string `json:"askSz"`
-		BidPx   string `json:"bidPx"`
-		BidSz   string `json:"bidSz"`
-		Open24h string `json:"open24h"`
-		Ts      string `json:"ts"`
-	}
 	type markRow struct {
 		InstId string `json:"instId"`
 		MarkPx string `json:"markPx"`
@@ -678,7 +709,7 @@ func (f *Feed) syncBatchTickersAndMarks(ctx context.Context) error {
 	}
 
 	var (
-		tickers []tickerRow
+		tickers []swapTickerRow
 		marks   []markRow
 		errTick error
 		errMark error
@@ -696,21 +727,36 @@ func (f *Feed) syncBatchTickersAndMarks(ctx context.Context) error {
 	}()
 	wg.Wait()
 
+	if errTick != nil || len(tickers) == 0 {
+		tickers = nil
+		if errTick == nil {
+			errTick = errors.New("empty ticker batch")
+		}
+	}
 	if errTick != nil && errMark != nil {
+		f.observeExchangeRadarTickers(time.Now().UnixMilli(), nil)
 		return fmt.Errorf("tickers & mark-price failed: %v; %v", errTick, errMark)
 	}
 
-	markByInst := make(map[string]markRow, len(contracts.ActiveSwaps24))
+	nowMs := time.Now().UnixMilli()
+	newlyPromoted := f.observeExchangeRadarTickers(nowMs, tickers)
+
+	trackedList := f.trackedSwaps()
+	trackedSet := make(map[string]bool, len(trackedList))
+	for _, id := range trackedList {
+		trackedSet[id] = true
+	}
+
+	markByInst := make(map[string]markRow, len(trackedSet))
 	for _, m := range marks {
-		if activeSwapSet[m.InstId] {
+		if trackedSet[m.InstId] {
 			markByInst[m.InstId] = m
 		}
 	}
 
-	nowMs := time.Now().UnixMilli()
 	f.mu.Lock()
 	for _, tk := range tickers {
-		if !activeSwapSet[tk.InstId] {
+		if !trackedSet[tk.InstId] {
 			continue
 		}
 		q := f.quotes[tk.InstId]
@@ -733,8 +779,13 @@ func (f *Feed) syncBatchTickersAndMarks(ctx context.Context) error {
 		if v := parseStrFloat(tk.Open24h); v > 0 {
 			q.Open24h = v
 		}
-		if ts := parseStrInt64(tk.Ts); ts > q.TsMs {
-			q.TsMs = ts
+		if ts := parseStrInt64(tk.Ts); ts > 0 {
+			if ts > nowMs {
+				ts = nowMs
+			}
+			if ts > q.TsMs {
+				q.TsMs = ts
+			}
 		} else if q.TsMs <= 0 {
 			q.TsMs = nowMs
 		}
@@ -773,13 +824,29 @@ func (f *Feed) syncBatchTickersAndMarks(ctx context.Context) error {
 		if q.Ask1 <= 0 {
 			q.Ask1 = mp
 		}
-		if ts := parseStrInt64(mr.Ts); ts > q.TsMs {
-			q.TsMs = ts
+		if ts := parseStrInt64(mr.Ts); ts > 0 {
+			if ts > nowMs {
+				ts = nowMs
+			}
+			if ts > q.TsMs {
+				q.TsMs = ts
+			}
 		}
 		f.quotes[id] = q
 	}
 	f.updatedAtMs = nowMs
 	f.mu.Unlock()
+
+	if len(newlyPromoted) > 0 && f.hydrateInFlight.CompareAndSwap(false, true) {
+		go func(ids []string) {
+			defer f.hydrateInFlight.Store(false)
+			hCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			defer cancel()
+			if n, hErr := f.SyncIncrementalCandlesForSymbols(hCtx, ids); hErr == nil && n > 0 {
+				f.notifyCandlesSynced(hCtx, n)
+			}
+		}(newlyPromoted)
+	}
 
 	return nil
 }
@@ -920,7 +987,7 @@ func (f *Feed) SyncTickersAndBooks(ctx context.Context, focusSymbols []string) e
 			}
 		}
 	} else {
-		targets = slices.Clone(contracts.ActiveSwaps24)
+		targets = f.trackedSwaps()
 	}
 
 	if len(targets) > 0 {
@@ -930,12 +997,28 @@ func (f *Feed) SyncTickersAndBooks(ctx context.Context, focusSymbols []string) e
 }
 
 // SyncIncrementalCandles fetches incremental confirmed candles (15m/1H/4H) + funding rates + live OI
-// across all 24 ActiveSwaps24 using a 12-goroutine worker pool, merging into data/v9/bars/<ID>_<TF>.bin.
+// across all Core-24 + active dynamic swaps using a 12-goroutine worker pool, merging into data/v9/bars/<ID>_<TF>.bin.
 func (f *Feed) SyncIncrementalCandles(ctx context.Context) (int, error) {
+	return f.SyncIncrementalCandlesForSymbols(ctx, f.trackedSwaps())
+}
+
+// SyncIncrementalCandlesForSymbols hydrates/updates 15m/1H/4H binary bars for targetSymbols.
+func (f *Feed) SyncIncrementalCandlesForSymbols(ctx context.Context, targetSymbols []string) (int, error) {
+	if len(targetSymbols) == 0 {
+		return 0, nil
+	}
 	f.candleSyncMu.Lock()
 	defer f.candleSyncMu.Unlock()
 
 	nowMs := time.Now().UnixMilli()
+	targetSet := make(map[string]bool, len(targetSymbols))
+	for _, id := range targetSymbols {
+		// Only canonical, registered IDs may become local bar-cache paths.
+		if id == "" || normalizeSwapInstId(id) != id {
+			return 0, errors.New("invalid or unregistered candle instrument")
+		}
+		targetSet[id] = true
+	}
 
 	// Kick off 1 batch open-interest request concurrently to attach live oiUsd to newly closed bars.
 	type oiRow struct {
@@ -944,7 +1027,7 @@ func (f *Feed) SyncIncrementalCandles(ctx context.Context) (int, error) {
 		OiCcy  string `json:"oiCcy"`
 		OiUsd  string `json:"oiUsd"`
 	}
-	oiUsdMap := make(map[string]float64, len(contracts.ActiveSwaps24))
+	oiUsdMap := make(map[string]float64, len(targetSymbols))
 	var oiMu sync.Mutex
 	var oiWg sync.WaitGroup
 	oiWg.Add(1)
@@ -957,7 +1040,7 @@ func (f *Feed) SyncIncrementalCandles(ctx context.Context) (int, error) {
 			oiMu.Lock()
 			defer oiMu.Unlock()
 			for _, r := range rows {
-				if !activeSwapSet[r.InstId] {
+				if !targetSet[r.InstId] {
 					continue
 				}
 				usd := parseStrFloat(r.OiUsd)
@@ -985,8 +1068,8 @@ func (f *Feed) SyncIncrementalCandles(ctx context.Context) (int, error) {
 		needFunding bool
 	}
 
-	plans := make([]instSyncPlan, 0, len(contracts.ActiveSwaps24))
-	for _, id := range contracts.ActiveSwaps24 {
+	plans := make([]instSyncPlan, 0, len(targetSymbols))
+	for _, id := range targetSymbols {
 		var tfsToFetch []tfSpec
 		for _, tf := range allTimeframes {
 			key := barCacheKey(id, tf.bar)
@@ -2030,7 +2113,7 @@ func (f *Feed) handleWsMessage(payload []byte) {
 		return
 	}
 	instId := msg.Arg.InstId
-	if !activeSwapSet[instId] || len(msg.Data) == 0 {
+	if !isTrackedOrRegisteredSwap(instId) || len(msg.Data) == 0 {
 		return
 	}
 
@@ -2176,14 +2259,15 @@ func (f *Feed) runWsSessionOnce(ctx context.Context) error {
 }
 
 func (f *Feed) nextRotatingBookSlice(batchSize int) []string {
-	n := len(contracts.ActiveSwaps24)
-	if batchSize >= n {
-		return slices.Clone(contracts.ActiveSwaps24)
+	tracked := f.trackedSwaps()
+	n := len(tracked)
+	if n == 0 || batchSize >= n {
+		return tracked
 	}
 	start := int((f.bookRoundIdx.Add(1) - 1) * uint64(batchSize) % uint64(n))
 	out := make([]string, 0, batchSize)
 	for i := 0; i < batchSize; i++ {
-		out = append(out, contracts.ActiveSwaps24[(start+i)%n])
+		out = append(out, tracked[(start+i)%n])
 	}
 	return out
 }
@@ -2234,39 +2318,53 @@ func (f *Feed) RunBackgroundLoop(ctx context.Context) {
 		}
 	}()
 
-	// Goroutine 2: Resilient 2s ticker/book + 60s incremental candle + 5m intel REST loop.
+	// Goroutine 2: Resilient 2s ticker/book + 60s incremental candle + 3m news + 5m intel + 30m catalog REST loop.
 	go func() {
 		defer wg.Done()
 
-		// Immediate warm hydration on loop start.
+		// Immediate warm hydration of 558-swap catalog, radar tickers, news catalysts, and candles on loop start.
+		_ = f.SyncExchangeInstruments(ctx)
 		_ = f.SyncTickersAndBooks(ctx, nil)
-		_, _ = f.SyncIncrementalCandles(ctx)
+		_, _ = f.SyncNewsCatalysts(ctx)
+		if n, _ := f.SyncIncrementalCandles(ctx); n > 0 {
+			f.notifyCandlesSynced(ctx, n)
+		}
 		_ = f.SyncIntel(ctx)
 
 		marketTicker := time.NewTicker(tickDur)
 		candleTicker := time.NewTicker(candleDur)
+		newsTicker := time.NewTicker(3 * time.Minute)
 		intelTicker := time.NewTicker(intelDur)
+		catalogTicker := time.NewTicker(time.Duration(catalogSyncMs) * time.Millisecond)
 		defer marketTicker.Stop()
 		defer candleTicker.Stop()
+		defer newsTicker.Stop()
 		defer intelTicker.Stop()
+		defer catalogTicker.Stop()
 
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-marketTicker.C:
-				// Always refresh batch mark-prices & tickers (<150ms, 2 REST calls).
+				// Always refresh batch mark-prices & 558 tickers (<150ms, 2 REST calls).
 				_ = f.syncBatchTickersAndMarks(ctx)
-				// When WS books5 is not actively streaming (e.g. proxy dropped WS upgrade),
-				// refresh L2 books via REST in 12-symbol rotating halves (full 24 every 4s at only 6 req/s).
-				if time.Now().UnixMilli()-f.lastWsBookMs.Load() > 5_000 {
+				// WebSocket books cover Core-24 only. Keep REST coverage for
+				// held dynamic positions even after the entry pool empties.
+				if time.Now().UnixMilli()-f.lastWsBookMs.Load() > 5_000 || len(f.trackedSwaps()) > len(contracts.ActiveSwaps24) {
 					_ = f.syncBooksForSymbols(ctx, f.nextRotatingBookSlice(12))
 				}
 				_ = f.persistLiveMarket()
 			case <-candleTicker.C:
-				_, _ = f.SyncIncrementalCandles(ctx)
+				if n, _ := f.SyncIncrementalCandles(ctx); n > 0 {
+					f.notifyCandlesSynced(ctx, n)
+				}
+			case <-newsTicker.C:
+				_, _ = f.SyncNewsCatalysts(ctx)
 			case <-intelTicker.C:
 				_ = f.SyncIntel(ctx)
+			case <-catalogTicker.C:
+				_ = f.SyncExchangeInstruments(ctx)
 			}
 		}
 	}()

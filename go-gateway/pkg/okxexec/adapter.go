@@ -82,9 +82,33 @@ var simFallbackPrices = map[string]float64{
 	"NVDA-USDT-SWAP": 140.0,
 }
 
+func positiveFinite(v float64) bool {
+	return v > 0 && !math.IsInf(v, 0)
+}
+
+func decimalsFromStep(step float64) int {
+	// Absolute tolerances can round e.g. 1e-8 to an integer. Use the shortest
+	// round-trippable non-exponential decimal representation of the step.
+	if !positiveFinite(step) {
+		return 0
+	}
+	_, decimals, _ := strings.Cut(strconv.FormatFloat(step, 'f', -1, 64), ".")
+	return len(decimals)
+}
+
 func specFor(instId string) instSpec {
 	if s, ok := swapSpecs[instId]; ok {
 		return s
+	}
+	if dyn, ok := contracts.LookupDynamicInstrument(instId); ok {
+		return instSpec{
+			ctVal:    dyn.CtVal,
+			lotSz:    dyn.LotSz,
+			minSz:    dyn.MinSz,
+			tickSz:   dyn.TickSz,
+			lotDecs:  decimalsFromStep(dyn.LotSz),
+			tickDecs: decimalsFromStep(dyn.TickSz),
+		}
 	}
 	return instSpec{ctVal: 1.0, lotSz: 0.01, minSz: 0.01, tickSz: 0.01, lotDecs: 2, tickDecs: 2}
 }
@@ -866,6 +890,10 @@ func extractJSONPayload(raw []byte) ([]byte, error) {
 }
 
 func (a *Adapter) runCliRaw(ctx context.Context, isWrite bool, subArgs ...string) ([]byte, error) {
+	return a.runCliRawChecked(ctx, isWrite, nil, subArgs...)
+}
+
+func (a *Adapter) runCliRawChecked(ctx context.Context, isWrite bool, beforeWrite func() error, subArgs ...string) ([]byte, error) {
 	if a.IsSimMode() {
 		return nil, errors.New("BLOCKED [SIM_CLI_FORBIDDEN]: subprocess calls to OKX CLI are strictly prohibited in sim mode")
 	}
@@ -891,6 +919,11 @@ func (a *Adapter) runCliRaw(ctx context.Context, isWrite bool, subArgs ...string
 		// A stop may have arrived while the account query was in flight.
 		if err := a.checkWriteAllowed(); err != nil {
 			return nil, fmt.Errorf("%w: %w", errWriteBlocked, err)
+		}
+		if beforeWrite != nil {
+			if err := beforeWrite(); err != nil {
+				return nil, fmt.Errorf("%w: %w", errWriteBlocked, err)
+			}
 		}
 	}
 	return a.invokeCli(ctx, subArgs...)
@@ -1249,9 +1282,10 @@ func parseBookRowToQuote(instId string, row map[string]any) (contracts.LiveQuote
 		depth5Ask += asks[i][0] * asks[i][1] * spec.ctVal
 	}
 
+	nowMs := time.Now().UnixMilli()
 	tsMs := asInt64(row["ts"])
-	if tsMs <= 0 {
-		tsMs = time.Now().UnixMilli()
+	if tsMs <= 0 || tsMs > nowMs {
+		tsMs = nowMs
 	}
 	mid := (bid1 + ask1) * 0.5
 
@@ -1358,7 +1392,7 @@ func (a *Adapter) OpenPositionForInst(ctx context.Context, instId string, plan c
 	if !plan.Allowed {
 		return nil, fmt.Errorf("BLOCKED [%s]: %s", plan.BlockCode, plan.BlockReason)
 	}
-	if plan.Contracts <= 0 || plan.LimitPx <= 0 || plan.SlPx <= 0 {
+	if !positiveFinite(plan.Contracts) || !positiveFinite(plan.LimitPx) || !positiveFinite(plan.SlPx) {
 		return nil, fmt.Errorf("OpenPosition(%s): invalid sizing plan (contracts=%v limitPx=%v slPx=%v)", instId, plan.Contracts, plan.LimitPx, plan.SlPx)
 	}
 
@@ -1366,41 +1400,37 @@ func (a *Adapter) OpenPositionForInst(ctx context.Context, instId string, plan c
 	if err != nil {
 		return nil, err
 	}
-	if isLong && !(plan.SlPx < plan.LimitPx) {
-		return nil, fmt.Errorf("OpenPosition(%s): long SL (%v) must be strictly below limitPx (%v)", instId, plan.SlPx, plan.LimitPx)
-	}
-	if !isLong && !(plan.SlPx > plan.LimitPx) {
-		return nil, fmt.Errorf("OpenPosition(%s): short SL (%v) must be strictly above limitPx (%v)", instId, plan.SlPx, plan.LimitPx)
-	}
-
 	lever := plan.Leverage
 	if lever <= 0 {
 		lever = a.defaultLev
 	}
-	if lever > maxStandardLev {
+	if lever < 1 || lever > maxStandardLev {
 		return nil, fmt.Errorf("BLOCKED [LEVERAGE_FLOOR_BREACH]: %dx exceeds 5x isolated floor", lever)
 	}
-
-	// Last-mile execution enforcement of Section 2.1 per-trade margin loss (<= 20%) and liqSafetyRatio (>= 2.2x)
-	stopDistPx := math.Abs(plan.LimitPx - plan.SlPx)
-	stopDistPct := stopDistPx / plan.LimitPx
-	if stopDistPct*float64(lever) > contracts.MaxSingleMarginLossPct+1e-9 {
-		return nil, fmt.Errorf(
-			"BLOCKED [MARGIN_LOSS_CAP_EXCEEDED]: stopDistPct=%.4f * %dx = %.4f exceeds %.2f single-trade margin loss cap",
-			stopDistPct, lever, stopDistPct*float64(lever), contracts.MaxSingleMarginLossPct,
-		)
+	spec := specFor(instId)
+	guard := func() error { return checkEntrySpec(instId, spec, lever) }
+	if err := guard(); err != nil {
+		return nil, err
 	}
-	liqPx := computeSimLiqPx(plan.LimitPx, isLong, lever)
-	liqDistPx := math.Abs(plan.LimitPx - liqPx)
-	if stopDistPx <= 0 || (liqDistPx/stopDistPx) < contracts.MinLiqSafetyRatio-1e-6 {
-		ratio := 0.0
-		if stopDistPx > 0 {
-			ratio = liqDistPx / stopDistPx
+	if err := checkEntryPrices(plan.LimitPx, plan.SlPx, isLong, lever); err != nil {
+		return nil, err
+	}
+	// Validate exactly what would be sent. Coarse ticks can collapse the stop
+	// onto the entry or widen the loss past the approved margin cap.
+	limitPx, pxStr := quantizePrice(instId, plan.LimitPx)
+	stopPx, slStr := quantizePrice(instId, plan.SlPx)
+	if err := checkEntryPrices(limitPx, stopPx, isLong, lever); err != nil {
+		return nil, err
+	}
+	plan.LimitPx, plan.SlPx = limitPx, stopPx
+	tpStr := ""
+	if plan.TpPx != nil && *plan.TpPx != 0 {
+		tp, str := quantizePrice(instId, *plan.TpPx)
+		if !positiveFinite(tp) || (isLong && tp <= limitPx) || (!isLong && tp >= limitPx) {
+			return nil, errors.New("BLOCKED [INVALID_TP]: invalid quantized target")
 		}
-		return nil, fmt.Errorf(
-			"BLOCKED [LIQ_SAFETY_FLOOR_BREACH]: liqSafetyRatio=%.3f < %.2f at %dx isolated leverage",
-			ratio, contracts.MinLiqSafetyRatio, lever,
-		)
+		tpStr = str
+		plan.TpPx = &tp
 	}
 
 	clOrdId, err = ensureValidClOrdId(clOrdId, "v9o")
@@ -1409,11 +1439,13 @@ func (a *Adapter) OpenPositionForInst(ctx context.Context, instId string, plan c
 	}
 
 	qtyVal, szStr := formatContractsFloor(instId, plan.Contracts)
-	spec := specFor(instId)
-	if qtyVal < spec.minSz-1e-12 {
+	if !positiveFinite(qtyVal) || qtyVal < spec.minSz || qtyVal > plan.Contracts {
 		return nil, fmt.Errorf("OpenPosition(%s): contracts %v below minSz %v", instId, qtyVal, spec.minSz)
 	}
 
+	if err := guard(); err != nil {
+		return nil, err
+	}
 	if err := a.ensureLeverageLocked(ctx, instId, lever); err != nil {
 		return nil, err
 	}
@@ -1421,9 +1453,6 @@ func (a *Adapter) OpenPositionForInst(ctx context.Context, instId string, plan c
 	if a.IsSimMode() {
 		return a.openSimPositionLocked(instId, isLong, closeSide, qtyVal, lever, plan, clOrdId)
 	}
-
-	pxStr := formatPrice(instId, plan.LimitPx)
-	slStr := formatPrice(instId, plan.SlPx)
 
 	baseArgs := []string{
 		"swap", "place",
@@ -1439,9 +1468,7 @@ func (a *Adapter) OpenPositionForInst(ctx context.Context, instId string, plan c
 		"--slTriggerPxType", "mark",
 	}
 	placeArgs := append([]string{}, baseArgs...)
-	hasTp := plan.TpPx != nil && *plan.TpPx > 0
-	if hasTp {
-		tpStr := formatPrice(instId, *plan.TpPx)
+	if tpStr != "" {
 		placeArgs = append(placeArgs,
 			"--tpTriggerPx", tpStr,
 			"--tpOrdPx=-1",
@@ -1449,105 +1476,20 @@ func (a *Adapter) OpenPositionForInst(ctx context.Context, instId string, plan c
 		)
 	}
 
-	placeRows, placeErr := a.runCliSlice(ctx, true, placeArgs...)
-	sCode, sMsg := firstRowStatus(placeRows)
-	if hasTp && (isNonFatalTpCode(sCode) || (placeErr != nil && isNonFatalTpErrText(placeErr.Error()))) {
-		clOrdId, _ = ensureValidClOrdId("", "v9o")
-		retryArgs := make([]string, len(baseArgs))
-		copy(retryArgs, baseArgs)
-		for i := 0; i+1 < len(retryArgs); i++ {
-			if retryArgs[i] == "--clOrdId" {
-				retryArgs[i+1] = clOrdId
-			}
+	place := func(args []string) ([]map[string]any, error) {
+		raw, err := a.runCliRawChecked(ctx, true, guard, args...)
+		if err != nil {
+			return nil, err
 		}
-		placeRows, placeErr = a.runCliSlice(ctx, true, retryArgs...)
+		return decodeCliRows(raw)
 	}
-	if placeErr != nil {
-		return nil, fmt.Errorf("OpenPosition(%s) place failed: %w", instId, placeErr)
+	rows, err := place(placeArgs)
+	// Retry without optional TP only after an explicit rejection. A CLI error
+	// or free-form error message cannot establish that no order was placed.
+	if code, _ := firstRowStatus(rows); err == nil && len(rows) == 1 && tpStr != "" && isNonFatalTpCode(code) && asString(rows[0]["ordId"]) == "" {
+		rows, err = place(baseArgs)
 	}
-	if err := checkFirstRowSCode(placeRows, "swap place"); err != nil {
-		return nil, fmt.Errorf("OpenPosition(%s): %w (%s)", instId, err, sMsg)
-	}
-
-	ordId := asString(placeRows[0]["ordId"])
-	if retCl := asString(placeRows[0]["clOrdId"]); retCl != "" {
-		clOrdId = retCl
-	}
-
-	var ordRow map[string]any
-	state := "live"
-	var fillPx, fillSz float64
-	waits := []time.Duration{60 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond}
-	for attempt := 0; attempt < len(waits); attempt++ {
-		select {
-		case <-time.After(waits[attempt]):
-		case <-ctx.Done():
-		}
-		getArgs := []string{"swap", "get", "--instId", instId}
-		if ordId != "" {
-			getArgs = append(getArgs, "--ordId", ordId)
-		} else {
-			getArgs = append(getArgs, "--clOrdId", clOrdId)
-		}
-		getRows, err := a.runCliSlice(ctx, false, getArgs...)
-		if err == nil && len(getRows) > 0 {
-			ordRow = getRows[0]
-			if ordId == "" {
-				ordId = asString(ordRow["ordId"])
-			}
-			state = strings.ToLower(strings.TrimSpace(asString(ordRow["state"])))
-			fillPx = asFloat(ordRow["avgPx"])
-			if fillPx <= 0 {
-				fillPx = asFloat(ordRow["fillPx"])
-			}
-			fillSz = asFloat(ordRow["accFillSz"])
-			if fillSz <= 0 {
-				fillSz = asFloat(ordRow["fillSz"])
-			}
-			if state == "filled" || state == "canceled" || state == "cancelled" {
-				break
-			}
-		}
-	}
-
-	var algoIds []string
-	algoRows, algoErr := a.runCliSlice(ctx, false, "swap", "algo", "orders", "--instId", instId, "--ordType", "conditional")
-	if algoErr == nil {
-		for _, ao := range filterProtectiveSlAlgos(algoRows, instId, closeSide) {
-			if id := asString(ao["algoId"]); id != "" {
-				algoIds = append(algoIds, id)
-			}
-		}
-	}
-	if len(algoIds) == 0 && ordRow != nil {
-		if attached, ok := ordRow["attachAlgoOrds"].([]any); ok {
-			for _, item := range attached {
-				if m, ok := item.(map[string]any); ok {
-					if id := asString(m["attachAlgoId"]); id != "" {
-						algoIds = append(algoIds, id)
-					}
-				}
-			}
-		}
-	}
-	primaryAlgoId := ""
-	if len(algoIds) > 0 {
-		primaryAlgoId = algoIds[0]
-	}
-
-	return &OrderReceipt{
-		ClOrdId: clOrdId,
-		OrdId:   ordId,
-		AlgoId:  primaryAlgoId,
-		AlgoIds: algoIds,
-		FillPx:  fillPx,
-		FillSz:  fillSz,
-		State:   state,
-		Raw: map[string]any{
-			"place": placeRows,
-			"order": ordRow,
-		},
-	}, nil
+	return a.resolveEntry(ctx, instId, clOrdId, closeSide, stopPx, qtyVal, rows, err)
 }
 
 // MoveSl is the V10 multi-child SL synchronizer alias (`SyncPositionSl`), updating ALL live mark-price child SL
@@ -1577,7 +1519,10 @@ func (a *Adapter) SyncPositionSl(
 ) ([]string, error) {
 	a.execMu.Lock()
 	defer a.execMu.Unlock()
+	return a.syncPositionSlLocked(ctx, instId, side, newSlPx)
+}
 
+func (a *Adapter) syncPositionSlLocked(ctx context.Context, instId, side string, newSlPx float64) ([]string, error) {
 	if err := a.checkWriteAllowed(); err != nil {
 		return nil, err
 	}
@@ -1619,7 +1564,7 @@ func (a *Adapter) SyncPositionSl(
 
 	spec := specFor(instId)
 	quantizedSlPx, newSlStr := quantizePrice(instId, newSlPx)
-	if quantizedSlPx <= 0 {
+	if !positiveFinite(quantizedSlPx) {
 		return nil, fmt.Errorf("SyncPositionSl(%s): quantized newSlPx <= 0 from %v", instId, newSlPx)
 	}
 
@@ -1632,7 +1577,6 @@ func (a *Adapter) SyncPositionSl(
 	if listErr != nil {
 		return nil, fmt.Errorf("SyncPositionSl(%s) query live protective SL algos failed: %w", instId, listErr)
 	}
-	_ = algoIds // All live protective SL algos for (instId, closeSide) are synchronized together so zero children lag behind.
 
 	// Strict monotonicity check across EVERY live child SL tranche: never widen any child stop!
 	if err := checkSlMonotonicity(closeSide, quantizedSlPx, spec.tickSz, liveAlgos); err != nil {
@@ -1802,7 +1746,7 @@ func (a *Adapter) PlaceProtectiveSl(ctx context.Context, instId string, side str
 		return "", err
 	}
 	qSlPx, _ := quantizePrice(instId, slPx)
-	if qSlPx <= 0 {
+	if !positiveFinite(qSlPx) {
 		return "", fmt.Errorf("PlaceProtectiveSl(%s): invalid slPx=%v", instId, slPx)
 	}
 	liveSignedPos, liveMarkPx, liveLiqPx, posErr := a.exchGetLivePositionLocked(ctx, instId)
@@ -1918,88 +1862,13 @@ func (a *Adapter) CloseOrReducePosition(ctx context.Context, instId string, posS
 		return a.closeSimPositionLocked(instId, closeOrderSide, clOrdId)
 	}
 
-	_, szStr := formatContractsFloor(instId, effSz)
-	placeRows, placeErr := a.runCliSlice(ctx, true,
-		"swap", "place",
-		"--instId", instId,
-		"--side", closeOrderSide,
-		"--ordType", "market",
-		"--sz", szStr,
-		"--tdMode", "isolated",
-		"--reduceOnly",
-		"--clOrdId", clOrdId,
-	)
-	if errors.Is(placeErr, errWriteBlocked) {
-		return nil, placeErr
-	}
-	if placeErr != nil || checkFirstRowSCode(placeRows, "swap place") != nil {
-		// Fail-open emergency native closePosition fallback for 100% FullClose (auto-cancels child algos too).
-		closeRows, closeErr := a.runCliSlice(ctx, true,
-			"swap", "close",
-			"--instId", instId,
-			"--mgnMode", "isolated",
-			"--autoCxl",
-		)
-		if closeErr != nil {
-			return nil, fmt.Errorf("CloseOrReducePosition(%s) market & close fallback failed: %w", instId, closeErr)
-		}
-		return &OrderReceipt{
-			ClOrdId: clOrdId,
-			FillSz:  liveAbsPos,
-			State:   "filled",
-			Raw:     closeRows,
-		}, nil
-	}
-
-	ordId := asString(placeRows[0]["ordId"])
-	var fillPx, fillSz float64
-	state := "filled"
-	var ordRow map[string]any
-
-	select {
-	case <-time.After(120 * time.Millisecond):
-	case <-ctx.Done():
-	}
-	if ordId != "" {
-		if getRows, getErr := a.runCliSlice(ctx, false, "swap", "get", "--instId", instId, "--ordId", ordId); getErr == nil && len(getRows) > 0 {
-			ordRow = getRows[0]
-			if st := strings.ToLower(strings.TrimSpace(asString(ordRow["state"]))); st != "" {
-				state = st
-			}
-			fillPx = asFloat(ordRow["avgPx"])
-			if fillPx <= 0 {
-				fillPx = asFloat(ordRow["fillPx"])
-			}
-			fillSz = asFloat(ordRow["accFillSz"])
-			if fillSz <= 0 {
-				fillSz = asFloat(ordRow["fillSz"])
-			}
-		}
-	}
-	if fillSz <= 0 {
-		fillSz = effSz
-	}
-
-	// Best-effort cleanup of any lingering standalone conditional SL child algos after 100% full close.
-	if liveAlgos, aErr := a.exchListProtectiveSlAlgosLocked(ctx, instId, closeOrderSide); aErr == nil {
-		for _, ao := range liveAlgos {
-			if aid := asString(ao["algoId"]); aid != "" {
-				_ = a.exchCancelSlAlgoLocked(ctx, instId, aid)
-			}
-		}
-	}
-
-	return &OrderReceipt{
-		ClOrdId: clOrdId,
-		OrdId:   ordId,
-		FillPx:  fillPx,
-		FillSz:  fillSz,
-		State:   state,
-		Raw: map[string]any{
-			"place": placeRows,
-			"order": ordRow,
-		},
-	}, nil
+	// Use the full exchange-reported position verbatim for reduce-only.
+	// A retired instrument may no longer have a current lot-size definition.
+	szStr := strconv.FormatFloat(effSz, 'f', -1, 64)
+	rows, placeErr := a.runCliSlice(ctx, true,
+		"swap", "place", "--instId", instId, "--side", closeOrderSide,
+		"--ordType", "market", "--sz", szStr, "--tdMode", "isolated", "--reduceOnly", "--clOrdId", clOrdId)
+	return a.resolveClose(ctx, instId, clOrdId, closeOrderSide, effSz, rows, placeErr)
 }
 
 // --- Unified Live / Sim Exchange Primitives (called under a.execMu) ---
@@ -2094,6 +1963,11 @@ func (a *Adapter) exchListProtectiveSlAlgosLocked(ctx context.Context, instId st
 	if err != nil {
 		return nil, err
 	}
+	for _, row := range algoRows {
+		if code := asString(row["sCode"]); row == nil || (code != "" && code != "0") || asString(row["instId"]) == "" {
+			return nil, errors.New("invalid response listing active protective orders")
+		}
+	}
 	return filterProtectiveSlAlgos(algoRows, instId, closeSide), nil
 }
 
@@ -2151,7 +2025,7 @@ func (a *Adapter) exchAmendSlAlgoLocked(ctx context.Context, instId string, algo
 }
 
 func (a *Adapter) exchPlaceSlAlgoLocked(ctx context.Context, instId string, closeSide string, sz float64, slPx float64) (string, error) {
-	if instId == "" || sz <= 0 || slPx <= 0 {
+	if instId == "" || !positiveFinite(sz) || !positiveFinite(slPx) {
 		return "", fmt.Errorf("PlaceProtectiveSl: invalid args instId=%q sz=%v slPx=%v", instId, sz, slPx)
 	}
 	qtyVal, szStr := formatContractsFloor(instId, sz)
@@ -2159,6 +2033,9 @@ func (a *Adapter) exchPlaceSlAlgoLocked(ctx context.Context, instId string, clos
 		return "", fmt.Errorf("PlaceProtectiveSl(%s): quantized sz <= 0 from %v", instId, sz)
 	}
 	qSlPx, slStr := quantizePrice(instId, slPx)
+	if !positiveFinite(qSlPx) {
+		return "", errors.New("invalid quantized stop price")
+	}
 
 	if a.IsSimMode() {
 		nowMs := time.Now().UnixMilli()
@@ -2224,8 +2101,11 @@ func (a *Adapter) exchCancelSlAlgoLocked(ctx context.Context, instId string, alg
 		a.sim.saveToDiskLocked()
 		return nil
 	}
-	_, err := a.runCliSlice(ctx, true, "swap", "algo", "cancel", "--instId", instId, "--algoId", algoId)
-	return err
+	rows, err := a.runCliSlice(ctx, true, "swap", "algo", "cancel", "--instId", instId, "--algoId", algoId)
+	if err != nil {
+		return err
+	}
+	return checkFirstRowSCode(rows, "swap algo cancel")
 }
 
 // --- Sim Exchange Implementation Helpers ---
@@ -3163,7 +3043,7 @@ func normalizeInstId(raw string) string {
 	if s == "" {
 		return ""
 	}
-	if isKnownSwap(s) || strings.HasSuffix(s, "-SWAP") {
+	if strings.HasSuffix(s, "-SWAP") {
 		return s
 	}
 	cand := s + "-USDT-SWAP"
@@ -3174,7 +3054,10 @@ func normalizeInstId(raw string) string {
 }
 
 func isKnownSwap(instId string) bool {
-	_, ok := swapSpecs[instId]
+	if _, ok := swapSpecs[instId]; ok {
+		return true
+	}
+	_, ok := contracts.LookupDynamicInstrument(instId)
 	return ok
 }
 
@@ -3263,22 +3146,26 @@ func formatSignedQty(instId string, signedSz float64) string {
 
 func formatContractsFloor(instId string, sz float64) (float64, string) {
 	spec := specFor(instId)
-	if sz <= 0 {
+	if !positiveFinite(sz) || !positiveFinite(spec.lotSz) {
 		return 0, "0"
 	}
-	q := sz
-	if spec.lotSz > 0 {
-		units := math.Floor((sz / spec.lotSz) + 1e-9)
-		q = units * spec.lotSz
+	// A binary division such as 0.29/0.01 can fall just below the next
+	// integer. Accept that step only if its actual wire quantity fits.
+	units := math.Floor(sz / spec.lotSz)
+	for _, u := range []float64{units + 1, units, units - 1} {
+		if u <= 0 {
+			break
+		}
+		wire := strconv.FormatFloat(u*spec.lotSz, 'f', spec.lotDecs, 64)
+		q, err := strconv.ParseFloat(wire, 64)
+		if err == nil && positiveFinite(q) && q <= sz {
+			if spec.lotDecs > 0 {
+				wire = strings.TrimRight(strings.TrimRight(wire, "0"), ".")
+			}
+			return q, wire
+		}
 	}
-	s := strconv.FormatFloat(q, 'f', spec.lotDecs, 64)
-	if spec.lotDecs > 0 {
-		s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
-	}
-	if q <= 0 {
-		return 0, "0"
-	}
-	return q, s
+	return 0, "0"
 }
 
 func firstRowStatus(rows []map[string]any) (string, string) {
@@ -3301,10 +3188,6 @@ func checkFirstRowSCode(rows []map[string]any, op string) error {
 
 func isNonFatalTpCode(sCode string) bool {
 	return sCode == "51277" || sCode == "51279"
-}
-
-func isNonFatalTpErrText(msg string) bool {
-	return strings.Contains(msg, "51277") || strings.Contains(msg, "51279")
 }
 
 func filterProtectiveSlAlgos(rows []map[string]any, instId string, closeSide string) []map[string]any {

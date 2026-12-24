@@ -1,6 +1,6 @@
 {
   "name": "aether-v10-trading",
-  "version": "10.0.0-beta.1",
+  "version": "10.0.0-beta.2",
   "description": "AETHER-V10 public beta · Personal research and self-directed trading · Rust and Go",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,

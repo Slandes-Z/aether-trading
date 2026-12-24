@@ -58,6 +58,13 @@ export const IMMUTABLE_FLOORS = deepFreeze({
     ],
     cryptoBetaSwaps: ['BTC-USDT-SWAP', 'ETH-USDT-SWAP', 'SOL-USDT-SWAP', 'DOGE-USDT-SWAP', 'MSTR-USDT-SWAP', 'COIN-USDT-SWAP'],
     cryptoBetaOptionUnderlyings: ['BTC-USD', 'ETH-USD', 'SOL-USD'],
+    dynamicUniverse: {
+      allowAllLinearUsdtSwaps: true,
+      minVol24hUsd: 750000,
+      maxSpreadBps: 15,
+      maxHotActive: 20,
+      excludeLeveragedEtfs: true,
+    },
   },
   options: {
     nakedShortAllowed: false,

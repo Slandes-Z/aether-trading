@@ -27,6 +27,7 @@ import (
 	"aether-v9/pkg/market"
 	"aether-v9/pkg/okxexec"
 	"aether-v9/pkg/riskcheck"
+	"aether-v9/pkg/sentinel"
 )
 
 // DaemonRPCRequest mirrors cmd/v9-daemon's UDS request schema.
@@ -65,29 +66,30 @@ type DaemonRPCRequest struct {
 
 // DaemonRPCResponse mirrors cmd/v9-daemon's UDS reply schema.
 type DaemonRPCResponse struct {
-	Ok         bool                          `json:"ok"`
-	Error      string                        `json:"error,omitempty"`
-	Source     string                        `json:"source,omitempty"`
-	ElapsedUs  int64                         `json:"elapsedUs"`
-	UptimeSec  int64                         `json:"uptimeSec,omitempty"`
-	Pid        int                           `json:"pid,omitempty"`
-	MemAllocMB float64                       `json:"memAllocMb,omitempty"`
-	MemSysMB   float64                       `json:"memSysMb,omitempty"`
-	Account    *contracts.AccountState       `json:"account,omitempty"`
-	Positions  []contracts.TrackedPosition   `json:"positions,omitempty"`
-	Scan       *contracts.KernelScanResponse `json:"scan,omitempty"`
-	OrderPlan  *contracts.SizingPlan         `json:"orderPlan,omitempty"`
-	Executed   bool                          `json:"executed"`
-	DryRun     bool                          `json:"dryRun"`
-	Receipt    *okxexec.OrderReceipt         `json:"receipt,omitempty"`
-	AlgoId     string                        `json:"algoId,omitempty"`
-	AlgoIds    []string                      `json:"algoIds,omitempty"`
-	Message    string                        `json:"message,omitempty"`
-	BarsSynced int                           `json:"barsSynced,omitempty"`
-	Evolve     map[string]any                `json:"evolve,omitempty"`
-	WakeEvents []contracts.WakeEvent         `json:"wakeEvents,omitempty"`
-	LatestSeq  int64                         `json:"latestSeq,omitempty"`
-	TimedOut   bool                          `json:"timedOut,omitempty"`
+	Ok          bool                          `json:"ok"`
+	Error       string                        `json:"error,omitempty"`
+	Source      string                        `json:"source,omitempty"`
+	ElapsedUs   int64                         `json:"elapsedUs"`
+	UptimeSec   int64                         `json:"uptimeSec,omitempty"`
+	Pid         int                           `json:"pid,omitempty"`
+	MemAllocMB  float64                       `json:"memAllocMb,omitempty"`
+	MemSysMB    float64                       `json:"memSysMb,omitempty"`
+	Account     *contracts.AccountState       `json:"account,omitempty"`
+	Positions   []contracts.TrackedPosition   `json:"positions,omitempty"`
+	Scan        *contracts.KernelScanResponse `json:"scan,omitempty"`
+	OrderPlan   *contracts.SizingPlan         `json:"orderPlan,omitempty"`
+	Executed    bool                          `json:"executed"`
+	DryRun      bool                          `json:"dryRun"`
+	Receipt     *okxexec.OrderReceipt         `json:"receipt,omitempty"`
+	OrderReview bool                          `json:"orderReviewRequired,omitempty"`
+	AlgoId      string                        `json:"algoId,omitempty"`
+	AlgoIds     []string                      `json:"algoIds,omitempty"`
+	Message     string                        `json:"message,omitempty"`
+	BarsSynced  int                           `json:"barsSynced,omitempty"`
+	Evolve      map[string]any                `json:"evolve,omitempty"`
+	WakeEvents  []contracts.WakeEvent         `json:"wakeEvents,omitempty"`
+	LatestSeq   int64                         `json:"latestSeq,omitempty"`
+	TimedOut    bool                          `json:"timedOut,omitempty"`
 }
 
 type flagKind int
@@ -365,6 +367,7 @@ func loadConfig(rootDir, cfgPath string) (contracts.V9Config, error) {
 	if cfg.Paths.DaemonSocketPath == "" {
 		cfg.Paths.DaemonSocketPath = "state/v9/daemon.sock"
 	}
+	_ = contracts.LoadDynamicInstrumentsFile(filepath.Join(resolvePath(rootDir, cfg.Paths.StateDir), "dynamic_instruments.json"))
 	return cfg, nil
 }
 
@@ -374,6 +377,9 @@ func normalizeInstId(raw string) string {
 		if s == sym || s+"-USDT-SWAP" == sym {
 			return sym
 		}
+	}
+	if dyn, ok := contracts.LookupDynamicInstrument(s); ok {
+		return dyn.InstId
 	}
 	return s
 }
@@ -407,6 +413,9 @@ func getSpec(instId string) instLotSpec {
 	if s, ok := swapSpecs[instId]; ok {
 		return s
 	}
+	if dyn, ok := contracts.LookupDynamicInstrument(instId); ok {
+		return instLotSpec{LotSz: dyn.LotSz, MinSz: dyn.MinSz, TickSz: dyn.TickSz}
+	}
 	return instLotSpec{LotSz: 0.01, MinSz: 0.01, TickSz: 0.01}
 }
 
@@ -424,6 +433,8 @@ func fileExists(path string) bool {
 	st, err := os.Stat(path)
 	return err == nil && !st.IsDir()
 }
+
+const lostReplyError = "ORDER_STATUS_UNKNOWN: no reliable daemon reply, reconcile before retrying"
 
 func tryCallDaemonUDS(ctx context.Context, sockPath string, req DaemonRPCRequest) (*DaemonRPCResponse, bool) {
 	if _, err := os.Stat(sockPath); err != nil {
@@ -468,7 +479,7 @@ func tryCallDaemonUDS(ctx context.Context, sockPath string, req DaemonRPCRequest
 	// the exchange. Never retry an ambiguous execution via the direct path.
 	transportFailure := func() (*DaemonRPCResponse, bool) {
 		if req.Execute {
-			return &DaemonRPCResponse{Source: "daemon_uds", Error: "ORDER_STATUS_UNKNOWN: no reliable daemon reply, reconcile before retrying"}, true
+			return &DaemonRPCResponse{Source: "daemon_uds", OrderReview: true, Error: lostReplyError}, true
 		}
 		return nil, false
 	}
@@ -489,6 +500,9 @@ func tryCallDaemonUDS(ctx context.Context, sockPath string, req DaemonRPCRequest
 
 	var resp DaemonRPCResponse
 	if err := json.Unmarshal(line, &resp); err != nil {
+		return transportFailure()
+	}
+	if req.Execute && ((!resp.Ok && strings.TrimSpace(resp.Error) == "") || (resp.Ok && !resp.Executed)) {
 		return transportFailure()
 	}
 	if resp.Source == "" {
@@ -707,8 +721,9 @@ func numFromMap(m map[string]any, keys ...string) float64 {
 
 // backfillQuotesFromBars ensures offline fallback has non-zero quotes derived from the freshest timeframe binary bar.
 func backfillQuotesFromBars(rootDir string, cfg *contracts.V9Config, quotes map[string]contracts.LiveQuote) map[string]contracts.LiveQuote {
+	tracked := contracts.TrackedSwapIds()
 	if quotes == nil {
-		quotes = make(map[string]contracts.LiveQuote, len(contracts.ActiveSwaps24))
+		quotes = make(map[string]contracts.LiveQuote, len(tracked))
 	}
 	barsDir := resolvePath(rootDir, cfg.Paths.BarsDir)
 	type tfCandidate struct {
@@ -721,7 +736,7 @@ func backfillQuotesFromBars(rootDir string, cfg *contracts.V9Config, quotes map[
 		{name: "1H", periodMs: 3_600_000, barsPer24h: 24},
 		{name: "4H", periodMs: 14_400_000, barsPer24h: 6},
 	}
-	for _, sym := range contracts.ActiveSwaps24 {
+	for _, sym := range tracked {
 		q, ok := quotes[sym]
 		if ok && q.MarkPx > 0 && q.Bid1 > 0 && q.Ask1 > 0 {
 			continue
@@ -911,6 +926,7 @@ func runDirectFallback(ctx context.Context, rootDir string, cfg *contracts.V9Con
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
 		acct, positions := loadLocalStateFallback(rootDir, cfg)
+		led.RefreshSentinelFlags(&acct)
 		scanReq := contracts.KernelScanRequest{
 			Cmd:                  "scan",
 			NowMs:                time.Now().UnixMilli(),
@@ -1016,6 +1032,11 @@ func directOpen(
 ) DaemonRPCResponse {
 	instId := normalizeInstId(req.InstId)
 	side := strings.ToLower(strings.TrimSpace(req.Side))
+	if req.Execute {
+		if err := sentinel.CheckEntry(led, instId); err != nil {
+			return DaemonRPCResponse{Error: err.Error(), OrderReview: strings.Contains(err.Error(), ledger.OrderStatusUnknown)}
+		}
+	}
 	marginUsd := cfg.Trading.TargetMarginUsd
 	if req.HasMargin {
 		marginUsd = req.MarginUsd
@@ -1198,115 +1219,19 @@ func directOpen(
 		return DaemonRPCResponse{Ok: false, DryRun: false, OrderPlan: plan, Error: "PAUSE_ENTRIES_ACTIVE"}
 	}
 
-	nowMs := time.Now().UnixMilli()
 	genomeId := strings.TrimSpace(checkResp.ActiveGenomeId)
 	if genomeId == "" {
 		genomeId = "v10-active"
 	}
-	clOrdId := fmt.Sprintf("v10o%d", time.Now().UnixNano()/1e6)
-	okxOpenSide := "buy"
-	if side == "short" {
-		okxOpenSide = "sell"
-	}
-	_ = led.RecordOrderIntent(ledger.OrderIntentRecord{
-		ClOrdId:         clOrdId,
-		InstId:          instId,
-		Sleeve:          "PERP",
-		Side:            okxOpenSide,
-		PosSide:         side,
-		OrdType:         "limit",
-		IntentClass:     "RISK_INCREASING",
-		Action:          "OPEN_PERP",
-		Status:          "SUBMITTED",
-		TargetContracts: plan.Contracts,
-		LimitTick:       plan.LimitPx,
-		StopTick:        plan.SlPx,
-		StopDistPx:      math.Abs(plan.LimitPx - plan.SlPx),
-		StopDistPct:     plan.StopDistPct,
-		RiskPct:         plan.RiskPct,
-		Leverage:        plan.Leverage,
-		MarginUsd:       plan.MarginUsd,
-		MaxRiskUsd:      plan.RiskUsd,
-		GenomeId:        genomeId,
-		Generation:      checkResp.ActiveGeneration,
-		EntryReason:     req.Reason,
-		CreatedAtMs:     nowMs,
-		UpdatedAtMs:     nowMs,
-	})
-
-	eCtx, eCancel := context.WithTimeout(okxexec.WithInstId(ctx, instId), 15*time.Second)
-	receipt, err := okx.OpenPositionForInst(eCtx, instId, *plan, side, clOrdId)
-	eCancel()
+	clOrdId := fmt.Sprintf("v10o%d", time.Now().UnixNano())
+	receipt, tracked, err := sentinel.SubmitEntry(ctx, okx, led, *plan, contracts.TrackedPosition{
+		InstId: instId, Side: side, Profile: profile,
+		GenomeId: genomeId, Generation: checkResp.ActiveGeneration, IsAPlus: req.IsAPlus,
+		StallHoursLimit: defaultStallHours(profile), EntryReason: req.Reason,
+	}, clOrdId)
 	if err != nil {
-		_ = led.RecordOrderIntent(ledger.OrderIntentRecord{
-			ClOrdId:     clOrdId,
-			InstId:      instId,
-			Sleeve:      "PERP",
-			Side:        okxOpenSide,
-			PosSide:     side,
-			IntentClass: "RISK_INCREASING",
-			Action:      "OPEN_PERP",
-			Status:      "FAILED",
-			GenomeId:    genomeId,
-			LastError:   err.Error(),
-			UpdatedAtMs: time.Now().UnixMilli(),
-		})
-		return DaemonRPCResponse{Ok: false, DryRun: false, OrderPlan: plan, Error: fmt.Sprintf("OPEN_EXEC_FAILED: %v", err)}
+		return DaemonRPCResponse{Receipt: receipt, OrderPlan: plan, OrderReview: led.OrderReviewRequired(), Error: fmt.Sprintf("OPEN_EXEC_FAILED: %v", err)}
 	}
-
-	entryPx := receipt.FillPx
-	if entryPx <= 0 {
-		entryPx = plan.LimitPx
-	}
-	qty := receipt.FillSz
-	if qty <= 0 {
-		qty = plan.Contracts
-	}
-	algoIds := receipt.AlgoIds
-	if len(algoIds) == 0 && receipt.AlgoId != "" {
-		algoIds = []string{receipt.AlgoId}
-	}
-	slCov := 0.0
-	if len(algoIds) > 0 {
-		slCov = qty
-	}
-	initRiskDist := math.Abs(entryPx - plan.SlPx)
-	stopDistPct := plan.StopDistPct
-	if stopDistPct <= 0 && entryPx > 0 {
-		stopDistPct = initRiskDist / entryPx
-	}
-	tracked := contracts.TrackedPosition{
-		InstId:             instId,
-		Side:               side,
-		Contracts:          qty,
-		EntryPx:            entryPx,
-		MarkPx:             entryPx,
-		MarginUsd:          plan.MarginUsd,
-		Leverage:           plan.Leverage,
-		EntryRiskPct:       plan.RiskPct,
-		StopDistPct:        stopDistPct,
-		LiqPx:              plan.LiqPx,
-		CurrentSlPx:        plan.SlPx,
-		CurrentTpPx:        plan.TpPx,
-		InitialRiskDistPx:  initRiskDist,
-		BestPx:             entryPx,
-		WorstPx:            entryPx,
-		SlCoveredContracts: slCov,
-		SlAlgoId:           receipt.AlgoId,
-		SlAlgoIds:          algoIds,
-		OpenedAtMs:         time.Now().UnixMilli(),
-		Profile:            profile,
-		GenomeId:           genomeId,
-		Generation:         checkResp.ActiveGeneration,
-		IsAPlus:            req.IsAPlus,
-		StallHoursLimit:    defaultStallHours(profile),
-		EntryReason:        req.Reason,
-	}
-	recClOrdId := receipt.ClOrdId
-	if recClOrdId == "" {
-		recClOrdId = clOrdId
-	}
-	_ = led.RegisterOpenedPosition(tracked, recClOrdId, receipt.OrdId)
 
 	return DaemonRPCResponse{
 		Ok:        true,
@@ -1316,7 +1241,7 @@ func directOpen(
 		OrderPlan: plan,
 		Receipt:   receipt,
 		AlgoId:    receipt.AlgoId,
-		AlgoIds:   algoIds,
+		AlgoIds:   tracked.SlAlgoIds,
 		Message:   "ORDER_EXECUTED_AND_REGISTERED",
 	}
 }
@@ -1332,6 +1257,9 @@ func directClose(
 	req DaemonRPCRequest,
 ) DaemonRPCResponse {
 	instId := normalizeInstId(req.InstId)
+	if req.Execute && led.PendingClose(instId) {
+		return DaemonRPCResponse{OrderReview: true, Error: ledger.OrderReviewMessage}
+	}
 	pct := req.Pct
 	if pct <= 0 {
 		pct = 100.0
@@ -1446,13 +1374,12 @@ func directClose(
 	if exitReason == "" {
 		exitReason = "MANUAL_CLI_FULL_CLOSE"
 	}
-	led.RecordPendingExitReason(instId, exitReason, "")
 
 	eCtx, eCancel := context.WithTimeout(ctx, 15*time.Second)
-	receipt, err := okx.CloseOrReducePosition(eCtx, instId, targetPos.Side, closeSz)
+	receipt, err := sentinel.SubmitClose(eCtx, okx, led, instId, targetPos.Side, closeSz, exitReason)
 	eCancel()
 	if err != nil {
-		return DaemonRPCResponse{Ok: false, DryRun: false, Error: fmt.Sprintf("CLOSE_EXEC_FAILED: %v", err)}
+		return DaemonRPCResponse{Receipt: receipt, OrderReview: led.OrderReviewRequired(), Error: fmt.Sprintf("CLOSE_EXEC_FAILED: %v", err)}
 	}
 	rCtx, rCancel := context.WithTimeout(ctx, 10*time.Second)
 	if bundle, bErr := okx.FetchAccountBundle(rCtx); bErr == nil {
@@ -1695,6 +1622,9 @@ func computeOriginalR(p contracts.TrackedPosition) (float64, float64) {
 }
 
 func renderPlainOutput(cmd string, req DaemonRPCRequest, resp *DaemonRPCResponse) {
+	if resp.OrderReview {
+		fmt.Println(ledger.OrderReviewMessage)
+	}
 	switch cmd {
 	case "status", "brief":
 		floorsTag := "UNVERIFIED"
@@ -1842,6 +1772,10 @@ func renderPlainOutput(cmd string, req DaemonRPCRequest, resp *DaemonRPCResponse
 		mode := "DRY-RUN"
 		if resp.Executed {
 			mode = "EXECUTED"
+		} else if req.Execute && resp.OrderReview {
+			mode = "REVIEW REQUIRED"
+		} else if req.Execute {
+			mode = "FAILED"
 		}
 		fmt.Printf("V9 OPEN [%s] | inst=%s side=%s profile=%s | ok=%v | %s\n",
 			mode, normalizeInstId(req.InstId), req.Side, req.Profile, resp.Ok, resp.Message)
@@ -1871,6 +1805,10 @@ func renderPlainOutput(cmd string, req DaemonRPCRequest, resp *DaemonRPCResponse
 		mode := "DRY-RUN"
 		if resp.Executed {
 			mode = "EXECUTED"
+		} else if req.Execute && resp.OrderReview {
+			mode = "REVIEW REQUIRED"
+		} else if req.Execute {
+			mode = "FAILED"
 		}
 		fmt.Printf("V9 %s [%s] | ok=%v | %s\n", strings.ToUpper(cmd), mode, resp.Ok, resp.Message)
 		if r := resp.Receipt; r != nil {
@@ -2504,6 +2442,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error loading config: %v\n", err)
 		os.Exit(1)
 	}
+	contracts.SetDynamicEntriesEnabled(cfg.Autonomous.AllowDynamicEntries)
 	if req.Execute {
 		req.ExecutionTarget = gateway.ExecutionTarget(&cfg)
 		if req.ExecutionTarget == "" {
@@ -2527,11 +2466,24 @@ func main() {
 		sockPath := resolvePath(rootDir, cfg.Paths.DaemonSocketPath)
 		if udsResp, ok := tryCallDaemonUDS(ctx, sockPath, req); ok {
 			resp = udsResp
+			if req.Execute && resp.Error == lostReplyError {
+				if err := ledger.NewManager(rootDir, &cfg).MarkLostReply(req.Cmd, normalizeInstId(req.InstId)); err != nil {
+					resp.Error += fmt.Sprintf(" (failed to persist review marker: %v)", err)
+				}
+			}
 		}
 	}
 	if resp == nil {
 		fb := runDirectFallback(ctx, rootDir, &cfg, req)
 		resp = &fb
+	}
+
+	if subcmd == "status" || subcmd == "brief" || subcmd == "resume" || subcmd == "scan" {
+		led := ledger.NewManager(rootDir, &cfg)
+		resp.OrderReview = resp.OrderReview || led.OrderReviewRequired()
+		if resp.OrderReview && resp.Account != nil {
+			resp.Account.PauseEntries = true
+		}
 	}
 
 	// Apply --top / --all slice filter identically across UDS & fallback responses for scan.
@@ -2550,6 +2502,9 @@ func main() {
 		fmt.Println(string(enc))
 	} else {
 		renderPlainOutput(subcmd, req, resp)
+		if subcmd == "scan" && resp.Ok {
+			printRadarDigest(os.Stdout, resolvePath(rootDir, cfg.Paths.StateDir), cfg.Autonomous.AllowDynamicEntries, time.Now())
+		}
 		if !resp.Ok && resp.Error != "" {
 			fmt.Fprintf(os.Stderr, "ERROR: %s\n", resp.Error)
 		}

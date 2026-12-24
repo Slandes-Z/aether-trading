@@ -23,7 +23,7 @@ use std::time::Instant;
 
 use crate::json::{parse_json, write_escaped_str};
 use crate::rpc::{
-    fill_missing_quotes_from_store, now_epoch_ms, parse_intel, parse_positions, parse_quotes,
+    fill_missing_quotes_from_store, now_epoch_ms, parse_intel, parse_positions,
     parse_scan_request, push_f64, serialize_scan_response, serve_uds, KernelEngine,
     KernelScanRequest, OrderCheckPayload, RpcConfig,
 };
@@ -174,13 +174,17 @@ fn read_req_input(path_or_dash: &str) -> Result<String, String> {
 }
 
 fn build_local_scan_request(root: &Path, state_dir: &Path) -> KernelScanRequest {
+    let _ = crate::rpc::load_dynamic_instruments_from_path(&state_dir.join("dynamic_instruments.json"));
     let now_ms = now_epoch_ms();
     let mut quotes = std::array::from_fn(|_| None);
+    let mut dynamic_quotes = Vec::new();
     let mut intel = parse_intel(None);
     let live_market_path = state_dir.join("live_market.json");
     if let Ok(raw) = fs::read_to_string(&live_market_path) {
         if let Ok(val) = parse_json(&raw) {
-            quotes = parse_quotes(val.get("quotes"), now_ms);
+            let parsed = crate::rpc::parse_quotes_with_dynamic(val.get("quotes"), now_ms);
+            quotes = parsed.0;
+            dynamic_quotes = parsed.1;
             intel = parse_intel(val.get("intel"));
         }
     }
@@ -225,6 +229,7 @@ fn build_local_scan_request(root: &Path, state_dir: &Path) -> KernelScanRequest 
         },
         positions,
         quotes,
+        dynamic_quotes,
         intel,
         order: None,
         outcome: None,

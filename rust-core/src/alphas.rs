@@ -578,12 +578,19 @@ struct PreAsset {
     rv_steps: [f64; RV_STEPS],
 }
 
+fn late_breakout(m: &PreAsset, dir: f64, dynamic: bool) -> bool {
+    let (prev, now) = if dynamic { (74.0, 78.0) } else { (64.0, 68.0) };
+    (dir > 0.0 && m.rsi_1h_prev > prev && m.rsi_1h > now)
+        || (dir < 0.0 && m.rsi_1h_prev < 100.0 - prev && m.rsi_1h < 100.0 - now)
+}
+
 /// `[0] INTRADAY_MOMENTUM` (`BREAKOUT` Primary Pillar — `1H + 4H` Donchian / Structural Breakout,
 /// optionally micro-enriched by fresh `15m` and live `L2` depth):
 /// - Fires at full strength on `1H + 4H` even when `15m` is empty!
 /// - Zero arbitrary "already rose" (`chg_24h`) ban; only guards against climax blow-off rejection wicks
 ///   and low-ER / low-volume chop fakeouts.
 fn eval_intraday_momentum(
+    spec: &crate::types::InstrumentSpec,
     b15: &BarView<'_>,
     b1h: &BarView<'_>,
     b4h: &BarView<'_>,
@@ -654,7 +661,9 @@ fn eval_intraday_momentum(
     let fresh_1h_up = n1 < 20 || prev_1h_c <= hi_1h * 1.002;
     let fresh_1h_dn = n1 < 20 || prev_1h_c >= lo_1h * 0.998;
 
-    // Reject dead-chop range pokes unless backed by decisive squeeze-ignition volume.
+    // New breakout heuristics apply only to radar instruments. The rolling
+    // reference portfolio keeps its original, closed-bar entry filters.
+    let dynamic = spec.idx >= NUM_ACTIVE_SWAPS;
     let vol_15m = if n15 >= 5 { volume_ratio(b15.vol, 20) } else { 0.0 };
     let vol_r = if n1 >= 4 {
         m.vol_ratio_1h.max(vol_15m).max(0.88 * m.vol_ratio_max)
@@ -662,11 +671,15 @@ fn eval_intraday_momentum(
         m.vol_ratio_max
     };
     let tr_r = m.tr_ratio_1h;
-    if m.er_4h < 0.22 {
+    if m.er_4h < 0.22 && !(dynamic && (vol_r >= 1.75 || m.er_1h >= 0.35)) {
         return (0.0, false);
     }
-    // Reject extreme >5.2% single-hour news/reopen gap spikes when volatility was already expanded
-    if n4 >= 85 && m.chg_1h_pct.abs() > 5.2 && m.atr_comp_4h > 1.15 {
+    let exhausted = if dynamic {
+        m.chg_1h_pct.abs() > 7.5 && m.atr_comp_4h > 1.25 && vol_r < 2.2
+    } else {
+        m.chg_1h_pct.abs() > 5.2 && m.atr_comp_4h > 1.15
+    };
+    if n4 >= 85 && exhausted {
         return (0.0, false);
     }
 
@@ -784,11 +797,7 @@ fn eval_intraday_momentum(
         raw *= (1.0 + 0.18 * aligned_l2).clamp(0.65, 1.22);
     }
 
-    // Symmetric anti-exhaustion guard: check `rsi_1h_prev` so a genuine squeeze/range breakout bar
-    // (jumping from RSI ~50 -> 75) fires at full strength while late chases when ALREADY stretched
-    // (`rsi_1h_prev > 64.0` or `< 36.0`) are blocked symmetrically!
-    if (dir > 0.0 && m.rsi_1h_prev > 64.0 && m.rsi_1h > 68.0)
-        || (dir < 0.0 && m.rsi_1h_prev < 36.0 && m.rsi_1h < 32.0)
+    if late_breakout(m, dir, dynamic)
         || (dir > 0.0 && m.rsi_1h > 88.0)
         || (dir < 0.0 && m.rsi_1h < 12.0)
     {
@@ -1025,7 +1034,7 @@ fn eval_pullback_reclaim(
 /// - Bidirectional Extreme-Fear Smart-Money / Funding Squeeze for Crypto & Crypto-Beta (`P06`).
 /// - Universal `1H + 4H` Bollinger-inside-Keltner AND ATR-Contraction (`NR` base) release across all 24 swaps.
 fn eval_squeeze_ignition(
-    idx: usize,
+    spec: &crate::types::InstrumentSpec,
     b15: &BarView<'_>,
     b1h: &BarView<'_>,
     b4h: &BarView<'_>,
@@ -1081,7 +1090,6 @@ fn eval_squeeze_ignition(
         && ((lo4_1h > 0.0 && cur_px < lo4_1h) || (lo4_15m > 0.0 && cur_px < lo4_15m));
 
     let vol_r = if n1 >= 4 { m.vol_ratio_1h } else { m.vol_ratio_max };
-    let spec = &ACTIVE_SWAPS[idx];
 
     let (hi12_1h, lo12_1h) = if n1 >= 4 {
         let p = n1 - 1;
@@ -1103,7 +1111,7 @@ fn eval_squeeze_ignition(
     if spec.is_crypto_beta {
         let funding = m.funding_rate;
         if intel_valid {
-            if let Some(flow) = asset_flow_for_swap(idx, intel) {
+            if let Some(flow) = asset_flow_for_swap(spec.idx, intel) {
                 let fg = intel.fear_greed;
                 let sm = flow.smart_money_long_pct;
                 let retail_ls = flow.retail_ls_ratio;
@@ -1194,31 +1202,47 @@ fn eval_squeeze_ignition(
         }
     }
 
-    // Universal Multi-Timeframe Volatility Squeeze Release (4H BB-inside-KC / ATR Contraction, aligned with wfo.rs:2567-2578):
+    // Keep the core score aligned with the 4H bars used by WFO. Only
+    // the radar instruments may react to a move inside a 4H interval.
+    let dynamic = spec.idx >= NUM_ACTIVE_SWAPS;
     if (n4 >= 20 || n1 >= 24)
-        && m.er_4h >= 0.20
+        && (m.er_4h >= 0.20 || (dynamic && (m.er_1h >= 0.32 || vol_r >= 1.75)))
         && vol_r >= 1.22
         && (breaks_12h_up || breaks_12h_dn)
     {
-        // Measure z-score on 4H (3.3-day) bars when available so US overnight 1H flat bars never fake a squeeze!
-        let (sq_now_4h, _, z_now) = if n4 >= 20 {
-            bollinger_keltner_squeeze(b4h.high, b4h.low, b4h.close, 20)
+        let (sq_now_4h, z_now) = if dynamic && n4 >= 20 {
+            let (sq, _, _) = bollinger_keltner_squeeze(b4h.high, b4h.low, b4h.close, 20);
+            let mid = sma_last(b4h.close, 20);
+            let mut sq_sum = 0.0;
+            for &v in &b4h.close[n4 - 20..] {
+                if v.is_finite() {
+                    let d = v - mid;
+                    sq_sum += d * d;
+                }
+            }
+            let std = (sq_sum / 20.0).max(0.0).sqrt().max(m.eff_atr_1h * 0.5);
+            (sq, (cur_px - mid) / std)
+        } else if n4 >= 20 {
+            let (sq, _, z) = bollinger_keltner_squeeze(b4h.high, b4h.low, b4h.close, 20);
+            (sq, z)
         } else {
-            bollinger_keltner_squeeze(b1h.high, b1h.low, b1h.close, 20)
+            let (sq, _, z1) = bollinger_keltner_squeeze(b1h.high, b1h.low, b1h.close, 20);
+            (sq, z1)
         };
         let release_up = z_now >= 0.95
             && breaks_12h_up
             && m.close_loc >= 0.62
-            && !(m.rsi_1h_prev > 64.0 && m.rsi_1h > 68.0);
+            && !late_breakout(m, 1.0, dynamic);
         let release_dn = z_now <= -0.95
             && breaks_12h_dn
             && m.close_loc <= 0.38
-            && !(m.rsi_1h_prev < 36.0 && m.rsi_1h < 32.0);
+            && !late_breakout(m, -1.0, dynamic);
 
         if release_up || release_dn {
             let mut was_compressed = sq_now_4h
                 || m.atr_comp_4h <= 0.85
-                || (spec.group == crate::types::AssetGroup::Crypto && m.atr_comp_1h <= 0.80);
+                || (spec.group == crate::types::AssetGroup::Crypto && m.atr_comp_1h <= 0.80)
+                || (dynamic && vol_r >= 1.85 && m.atr_comp_1h <= 0.90);
             if !was_compressed && n4 >= 22 {
                 let max_b4 = 5.min(n4 - 20);
                 for back in 1..=max_b4 {
@@ -1808,6 +1832,415 @@ fn build_plain_rationale(m: &PreAsset, scores: &[f64; NUM_ALPHAS], sl_dist_px: f
     out
 }
 
+fn build_pre_asset(
+    b15: &BarView<'_>,
+    b1h: &BarView<'_>,
+    b4h: &BarView<'_>,
+    q_opt: Option<&LiveQuote>,
+    default_rank: usize,
+) -> PreAsset {
+    let cur_px = resolve_latest_price(b15, b1h, b4h, q_opt);
+    if !cur_px.is_finite() || cur_px <= 0.0 {
+        return PreAsset {
+            rs_rank_24: default_rank,
+            ..PreAsset::default()
+        };
+    }
+
+    // Only trust 15m bars when their latest closed timestamp is at/newer than 1H!
+    let b15_fresh = match (b15.last_close_ts(), b1h.last_close_ts()) {
+        (Some(t15), Some(t1)) => t15 >= t1,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+
+    let l2_imbalance = q_opt.map(compute_l2_imbalance).unwrap_or(0.0);
+
+    let ref_1h = if b15_fresh && b15.len() >= 5 {
+        b15.close[b15.len() - 5]
+    } else if b1h.len() >= 2 {
+        b1h.close[b1h.len() - 2]
+    } else if b1h.len() == 1 {
+        b1h.open[0]
+    } else if !b15.is_empty() {
+        b15.open[0]
+    } else {
+        cur_px
+    };
+
+    let ref_4h = if b1h.len() >= 5 {
+        b1h.close[b1h.len() - 5]
+    } else if b4h.len() >= 2 {
+        b4h.close[b4h.len() - 2]
+    } else if b4h.len() == 1 {
+        b4h.open[0]
+    } else if !b1h.is_empty() {
+        b1h.open[0]
+    } else {
+        cur_px
+    };
+
+    let bar_ts = b1h.last_close_ts().or_else(|| b4h.last_close_ts()).unwrap_or(0);
+    let bars_fresh_for_24h = match q_opt {
+        Some(q) if q.ts_ms > 0 && bar_ts > 0 => (q.ts_ms - bar_ts).abs() <= 2 * PERIOD_1H_MS,
+        _ => true,
+    };
+    let quote_distinct_open24 = q_opt.and_then(|q| {
+        if q.open_24h.is_finite()
+            && q.open_24h > 0.0
+            && (q.open_24h - cur_px).abs() > cur_px * 1e-7
+        {
+            Some(q.open_24h)
+        } else {
+            None
+        }
+    });
+
+    let ref_24h = if b1h.len() >= 25 && bars_fresh_for_24h {
+        b1h.close[b1h.len() - 25]
+    } else if b4h.len() >= 7 && bars_fresh_for_24h {
+        b4h.close[b4h.len() - 7]
+    } else if let Some(o24) = quote_distinct_open24 {
+        o24
+    } else if b1h.len() >= 25 {
+        b1h.close[b1h.len() - 25]
+    } else if b4h.len() >= 7 {
+        b4h.close[b4h.len() - 7]
+    } else if !b4h.is_empty() {
+        b4h.open[0]
+    } else if !b1h.is_empty() {
+        b1h.open[0]
+    } else {
+        cur_px
+    };
+
+    let ref_5d = if b4h.len() > 30 {
+        b4h.close[b4h.len() - 31]
+    } else if b1h.len() > 120 {
+        b1h.close[b1h.len() - 121]
+    } else if !b4h.is_empty() {
+        b4h.close[0]
+    } else if !b1h.is_empty() {
+        b1h.close[0]
+    } else {
+        cur_px
+    };
+
+    let chg_1h_pct = pct_change(cur_px, ref_1h);
+    let chg_4h_pct = pct_change(cur_px, ref_4h);
+    let chg_24h_pct = pct_change(cur_px, ref_24h);
+    let ret_5d_pct = pct_change(cur_px, ref_5d);
+
+    let raw_atr_4h = atr_last(b4h.high, b4h.low, b4h.close, 14);
+    let raw_atr_1h = atr_last(b1h.high, b1h.low, b1h.close, 14);
+    let raw_atr_15m = if raw_atr_1h <= 0.0 && b15_fresh {
+        atr_last(b15.high, b15.low, b15.close, 14)
+    } else {
+        0.0
+    };
+
+    let atr_4h = if raw_atr_4h > 0.0 {
+        raw_atr_4h
+    } else if raw_atr_1h > 0.0 {
+        raw_atr_1h * 2.0
+    } else if raw_atr_15m > 0.0 {
+        raw_atr_15m * 4.0
+    } else {
+        (cur_px * 0.016).max(1e-8)
+    };
+
+    let base_atr_1h = if raw_atr_1h > 0.0 {
+        raw_atr_1h
+    } else if raw_atr_15m > 0.0 {
+        raw_atr_15m * 2.0
+    } else {
+        (atr_4h * 0.5).max(1e-8)
+    };
+    let dv = daily_spaced_vol_px(b4h.close, 20);
+    let daily_vol_px = if dv > 1e-8 {
+        dv.max(0.85 * atr_4h)
+    } else {
+        (1.65 * atr_4h).max(cur_px * 0.012).max(1e-8)
+    };
+    let daily_vol_pct = ((daily_vol_px / cur_px) * 100.0).max(0.45);
+
+    let atr_1h = if raw_atr_4h > 0.0 {
+        base_atr_1h.max(0.34 * raw_atr_4h).max(0.22 * daily_vol_px)
+    } else {
+        base_atr_1h.max(0.22 * daily_vol_px)
+    };
+    let eff_atr_1h = atr_1h.max(cur_px * 0.0020).max(1e-8);
+
+    let atr_comp_1h = if b1h.len() >= 28 {
+        let fast = atr_last(b1h.high, b1h.low, b1h.close, 7);
+        let slow = atr_last(b1h.high, b1h.low, b1h.close, 42);
+        if slow > 1e-12 { fast / slow } else { 1.0 }
+    } else {
+        1.0
+    };
+    let atr_comp_4h = if b4h.len() >= 20 {
+        let fast = atr_last(b4h.high, b4h.low, b4h.close, 6);
+        let slow = atr_last(b4h.high, b4h.low, b4h.close, 28);
+        if slow > 1e-12 { fast / slow } else { 1.0 }
+    } else {
+        1.0
+    };
+
+    let er_4h = if b4h.len() >= 4 {
+        efficiency_ratio(b4h.close, 12)
+    } else if b1h.len() >= 4 {
+        efficiency_ratio(b1h.close, 24)
+    } else {
+        0.5
+    };
+    let er_1h = if b1h.len() >= 4 {
+        efficiency_ratio(b1h.close, 12)
+    } else {
+        er_4h
+    };
+
+    let rsi_1h = if b1h.len() >= 3 {
+        rsi_last(b1h.close, 14)
+    } else if b4h.len() >= 3 {
+        rsi_last(b4h.close, 14)
+    } else {
+        50.0
+    };
+    let rsi_1h_prev = if b1h.len() >= 4 {
+        rsi_last(&b1h.close[..b1h.len() - 1], 14)
+    } else if b4h.len() >= 4 {
+        rsi_last(&b4h.close[..b4h.len() - 1], 14)
+    } else {
+        rsi_1h
+    };
+    let rsi_4h = if b4h.len() >= 3 {
+        rsi_last(b4h.close, 14)
+    } else {
+        rsi_1h
+    };
+
+    let close_loc = latest_close_loc(b1h, b4h, b15, b15_fresh, cur_px);
+    let tr_ratio_1h = if b1h.len() >= 2 {
+        let i = b1h.len() - 1;
+        let tr = (b1h.high[i] - b1h.low[i])
+            .abs()
+            .max((b1h.high[i] - b1h.close[i - 1]).abs())
+            .max((b1h.low[i] - b1h.close[i - 1]).abs());
+        (tr / eff_atr_1h).clamp(0.0, 6.0)
+    } else {
+        1.0
+    };
+
+    let ema1h = compute_ema1h_set(b1h.close);
+    let ema4h = compute_ema4h_set(b4h.close);
+
+    let rs_score = 0.50 * (chg_24h_pct / daily_vol_pct)
+        + 0.30 * (chg_4h_pct / (daily_vol_pct * 0.45))
+        + 0.20 * (ret_5d_pct / (daily_vol_pct * 2.24));
+
+    let cs_norm_move = 0.45 * (chg_1h_pct / (daily_vol_pct * 0.25))
+        + 0.55 * (chg_4h_pct / (daily_vol_pct * 0.50));
+
+    let mut rv_steps = [0.0; RV_STEPS];
+    let mut has_rv_series = false;
+    if b1h.len() > RV_STEPS {
+        let n1 = b1h.len();
+        let start = n1 - 1 - RV_STEPS;
+        let step_vol = (eff_atr_1h / cur_px).max(0.0015);
+        for k in 0..RV_STEPS {
+            let c0 = b1h.close[start + k];
+            let c1 = if k + 1 == RV_STEPS {
+                cur_px
+            } else {
+                b1h.close[start + k + 1]
+            };
+            if c0.is_finite() && c1.is_finite() && c0 > 0.0 && c1 > 0.0 {
+                rv_steps[k] = ((c1 - c0) / c0) / step_vol;
+            }
+        }
+        has_rv_series = true;
+    }
+
+    let vol_15m = if b15_fresh {
+        volume_ratio(b15.vol, 20)
+    } else {
+        0.0
+    };
+    let vol_ratio_1h_clean = diurnal_clean_volume_ratio_1h(b1h.vol);
+    let vol_ratio_4h_clean = diurnal_clean_volume_ratio_4h(b4h.vol);
+    let vol_ratio_max = vol_ratio_1h_clean.max(vol_ratio_4h_clean).max(vol_15m);
+    let vol_ratio_3b_1h = max_recent_diurnal_vol_ratio_1h(b1h.vol, 3);
+
+    PreAsset {
+        has_data: true,
+        b15_fresh,
+        cur_px,
+        atr_1h,
+        eff_atr_1h,
+        atr_4h,
+        atr_comp_1h,
+        atr_comp_4h,
+        er_4h,
+        er_1h,
+        rsi_1h,
+        rsi_1h_prev,
+        rsi_4h,
+        close_loc,
+        tr_ratio_1h,
+        daily_vol_px,
+        daily_vol_pct,
+        chg_1h_pct,
+        chg_4h_pct,
+        chg_24h_pct,
+        l2_imbalance,
+        funding_rate: latest_funding_rate(b1h, b4h, q_opt),
+        oi_delta_4h_pct: latest_oi_delta_4h_pct(b4h, b1h),
+        vol_ratio_1h: vol_ratio_1h_clean,
+        vol_ratio_max,
+        vol_ratio_3b_1h,
+        ema1h,
+        ema4h,
+        rs_score,
+        rs_rank_24: default_rank,
+        cs_norm_move,
+        has_rv_series,
+        rv_steps,
+    }
+}
+
+pub fn compute_dynamic_alphas(
+    store: &MarketStore,
+    core_alphas: &[AlphaOutput; 24],
+    dyn_specs: &[&'static crate::types::InstrumentSpec],
+    dyn_quotes: &[(String, LiveQuote)],
+    intel: &IntelSnapshot,
+    genome: &Genome,
+    cutoff_ts_ms: Option<i64>,
+) -> Vec<AlphaOutput> {
+    if dyn_specs.is_empty() {
+        return Vec::new();
+    }
+    let intel_valid = is_intel_causally_valid(intel, cutoff_ts_ms);
+    let sl_mult_1h = if genome.sl_atr_mult_1h.is_finite() && genome.sl_atr_mult_1h > 0.0 {
+        genome.sl_atr_mult_1h
+    } else {
+        2.2
+    };
+
+    let mut out = Vec::with_capacity(dyn_specs.len());
+    for spec in dyn_specs {
+        let b15 = causal_view(store.bars_15m.get(spec.idx), PERIOD_15M_MS, cutoff_ts_ms);
+        let b1h = causal_view(store.bars_1h.get(spec.idx), PERIOD_1H_MS, cutoff_ts_ms);
+        let b4h = causal_view(store.bars_4h.get(spec.idx), PERIOD_4H_MS, cutoff_ts_ms);
+
+        let q_opt = dyn_quotes
+            .iter()
+            .find(|(id, _)| id == spec.inst_id)
+            .map(|(_, q)| q)
+            .filter(|q| match cutoff_ts_ms {
+                Some(c) => q.ts_ms > 0 && q.ts_ms <= c,
+                None => true,
+            });
+
+        // Require actual bar history (at least 6 1H or 4H bars) so quote-only entries never fire blind!
+        if b1h.len() < 6 && b4h.len() < 6 {
+            out.push(AlphaOutput {
+                scores: [0.0; NUM_ALPHAS],
+                suggested_sl_dist_px: 0.0,
+                atr_1h: 0.0,
+                atr_4h: 0.0,
+                er_4h: 0.0,
+                rs_rank_24: 12,
+                chg_1h_pct: 0.0,
+                chg_4h_pct: 0.0,
+                chg_24h_pct: 0.0,
+                l2_imbalance: 0.0,
+                rationale: String::from("INSUFFICIENT_BARS"),
+            });
+            continue;
+        }
+
+        let mut m = build_pre_asset(&b15, &b1h, &b4h, q_opt, 12);
+        if !m.has_data {
+            out.push(AlphaOutput {
+                scores: [0.0; NUM_ALPHAS],
+                suggested_sl_dist_px: 0.0,
+                atr_1h: 0.0,
+                atr_4h: 0.0,
+                er_4h: 0.0,
+                rs_rank_24: 12,
+                chg_1h_pct: 0.0,
+                chg_4h_pct: 0.0,
+                chg_24h_pct: 0.0,
+                l2_imbalance: 0.0,
+                rationale: String::from("INSUFFICIENT_BARS"),
+            });
+            continue;
+        }
+
+        // Calibrate rs_rank_24 onto the Core 24 quantile scale (1 = strongest, 24 = weakest).
+        let stronger_core = core_alphas
+            .iter()
+            .filter(|a| a.rationale != "INSUFFICIENT_BARS" && a.chg_24h_pct > m.chg_24h_pct)
+            .count();
+        m.rs_rank_24 = (1 + stronger_core).clamp(1, NUM_ACTIVE_SWAPS);
+
+        let resid_z = if b1h.len() >= 20 {
+            z_score(b1h.close, 20)
+        } else if b4h.len() >= 12 {
+            z_score(b4h.close, 12)
+        } else {
+            0.0
+        };
+
+        let (mut s0, is_wide_4h_break) = eval_intraday_momentum(spec, &b15, &b1h, &b4h, &m);
+        let mut s1 = eval_pullback_reclaim(&b15, &b1h, &b4h, &m);
+        let mut s2 = eval_squeeze_ignition(spec, &b15, &b1h, &b4h, &m, intel, intel_valid, genome);
+        let s3 = eval_trend_core(&b1h, &b4h, &m);
+        let (mut s4, rev_flush_sl_dist) =
+            eval_cluster_rv(spec.idx, &b15, &b1h, &b4h, &m, resid_z, intel, intel_valid);
+
+        let awaiting_4h_close = !m.b15_fresh
+            && match (b1h.last_close_ts(), b4h.last_close_ts()) {
+                (Some(t1), Some(t4)) => t1 > t4,
+                _ => false,
+            };
+        if awaiting_4h_close {
+            s0 *= 0.45;
+            s1 *= 0.45;
+            s2 *= 0.45;
+            if s4.abs() > 5.0 {
+                s4 *= 0.45;
+            }
+        }
+
+        let scores = [s0, s1, s2, s3, s4];
+        let suggested_sl_dist_px = compute_structural_sl_dist_px(
+            &m,
+            &scores,
+            is_wide_4h_break,
+            rev_flush_sl_dist,
+            sl_mult_1h,
+        );
+        let rationale = build_plain_rationale(&m, &scores, suggested_sl_dist_px);
+
+        out.push(AlphaOutput {
+            scores,
+            suggested_sl_dist_px,
+            atr_1h: m.atr_1h,
+            atr_4h: m.atr_4h,
+            er_4h: m.er_4h,
+            rs_rank_24: m.rs_rank_24,
+            chg_1h_pct: m.chg_1h_pct,
+            chg_4h_pct: m.chg_4h_pct,
+            chg_24h_pct: m.chg_24h_pct,
+            l2_imbalance: m.l2_imbalance,
+            rationale,
+        });
+    }
+    out
+}
+
 pub fn compute_all_alphas(
     store: &MarketStore,
     quotes: &[Option<LiveQuote>; 24],
@@ -1830,275 +2263,7 @@ pub fn compute_all_alphas(
         views_15m[idx] = b15;
         views_1h[idx] = b1h;
         views_4h[idx] = b4h;
-
-        let cur_px = resolve_latest_price(&b15, &b1h, &b4h, q_opt);
-        if !cur_px.is_finite() || cur_px <= 0.0 {
-            pre[idx].rs_rank_24 = idx + 1;
-            continue;
-        }
-
-        // Only trust 15m bars when their latest closed timestamp is at/newer than 1H!
-        let b15_fresh = match (b15.last_close_ts(), b1h.last_close_ts()) {
-            (Some(t15), Some(t1)) => t15 >= t1,
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-
-        let l2_imbalance = q_opt.map(compute_l2_imbalance).unwrap_or(0.0);
-
-        let ref_1h = if b15_fresh && b15.len() >= 5 {
-            b15.close[b15.len() - 5]
-        } else if b1h.len() >= 2 {
-            b1h.close[b1h.len() - 2]
-        } else if b1h.len() == 1 {
-            b1h.open[0]
-        } else if !b15.is_empty() {
-            b15.open[0]
-        } else {
-            cur_px
-        };
-
-        let ref_4h = if b1h.len() >= 5 {
-            b1h.close[b1h.len() - 5]
-        } else if b4h.len() >= 2 {
-            b4h.close[b4h.len() - 2]
-        } else if b4h.len() == 1 {
-            b4h.open[0]
-        } else if !b1h.is_empty() {
-            b1h.open[0]
-        } else {
-            cur_px
-        };
-
-        // Prefer true causal 24h bar close when fresh bars exist so omitted `open24h` in backtest
-        // quotes (which rpc.rs defaults to `lastPx`) never zeroes out `chg_24h_pct`!
-        let bar_ts = b1h.last_close_ts().or_else(|| b4h.last_close_ts()).unwrap_or(0);
-        let bars_fresh_for_24h = match q_opt {
-            Some(q) if q.ts_ms > 0 && bar_ts > 0 => (q.ts_ms - bar_ts).abs() <= 2 * PERIOD_1H_MS,
-            _ => true,
-        };
-        let quote_distinct_open24 = q_opt.and_then(|q| {
-            if q.open_24h.is_finite()
-                && q.open_24h > 0.0
-                && (q.open_24h - cur_px).abs() > cur_px * 1e-7
-            {
-                Some(q.open_24h)
-            } else {
-                None
-            }
-        });
-
-        let ref_24h = if b1h.len() >= 25 && bars_fresh_for_24h {
-            b1h.close[b1h.len() - 25]
-        } else if b4h.len() >= 7 && bars_fresh_for_24h {
-            b4h.close[b4h.len() - 7]
-        } else if let Some(o24) = quote_distinct_open24 {
-            o24
-        } else if b1h.len() >= 25 {
-            b1h.close[b1h.len() - 25]
-        } else if b4h.len() >= 7 {
-            b4h.close[b4h.len() - 7]
-        } else if !b4h.is_empty() {
-            b4h.open[0]
-        } else if !b1h.is_empty() {
-            b1h.open[0]
-        } else {
-            cur_px
-        };
-
-        let ref_5d = if b4h.len() > 30 {
-            b4h.close[b4h.len() - 31]
-        } else if b1h.len() > 120 {
-            b1h.close[b1h.len() - 121]
-        } else if !b4h.is_empty() {
-            b4h.close[0]
-        } else if !b1h.is_empty() {
-            b1h.close[0]
-        } else {
-            cur_px
-        };
-
-        let chg_1h_pct = pct_change(cur_px, ref_1h);
-        let chg_4h_pct = pct_change(cur_px, ref_4h);
-        let chg_24h_pct = pct_change(cur_px, ref_24h);
-        let ret_5d_pct = pct_change(cur_px, ref_5d);
-
-        let raw_atr_4h = atr_last(b4h.high, b4h.low, b4h.close, 14);
-        let raw_atr_1h = atr_last(b1h.high, b1h.low, b1h.close, 14);
-        let raw_atr_15m = if raw_atr_1h <= 0.0 && b15_fresh {
-            atr_last(b15.high, b15.low, b15.close, 14)
-        } else {
-            0.0
-        };
-
-        let atr_4h = if raw_atr_4h > 0.0 {
-            raw_atr_4h
-        } else if raw_atr_1h > 0.0 {
-            raw_atr_1h * 2.0
-        } else if raw_atr_15m > 0.0 {
-            raw_atr_15m * 4.0
-        } else {
-            (cur_px * 0.016).max(1e-8)
-        };
-
-        let base_atr_1h = if raw_atr_1h > 0.0 {
-            raw_atr_1h
-        } else if raw_atr_15m > 0.0 {
-            raw_atr_15m * 2.0
-        } else {
-            (atr_4h * 0.5).max(1e-8)
-        };
-        let dv = daily_spaced_vol_px(b4h.close, 20);
-        let daily_vol_px = if dv > 1e-8 {
-            dv.max(0.85 * atr_4h)
-        } else {
-            (1.65 * atr_4h).max(cur_px * 0.012).max(1e-8)
-        };
-        let daily_vol_pct = ((daily_vol_px / cur_px) * 100.0).max(0.45);
-
-        // Floor 1H ATR against US overnight/weekend flat-bar volatility collapse!
-        let atr_1h = if raw_atr_4h > 0.0 {
-            base_atr_1h.max(0.34 * raw_atr_4h).max(0.22 * daily_vol_px)
-        } else {
-            base_atr_1h.max(0.22 * daily_vol_px)
-        };
-        let eff_atr_1h = atr_1h.max(cur_px * 0.0020).max(1e-8);
-
-        let atr_comp_1h = if b1h.len() >= 28 {
-            let fast = atr_last(b1h.high, b1h.low, b1h.close, 7);
-            let slow = atr_last(b1h.high, b1h.low, b1h.close, 42);
-            if slow > 1e-12 { fast / slow } else { 1.0 }
-        } else {
-            1.0
-        };
-        let atr_comp_4h = if b4h.len() >= 20 {
-            let fast = atr_last(b4h.high, b4h.low, b4h.close, 6);
-            let slow = atr_last(b4h.high, b4h.low, b4h.close, 28);
-            if slow > 1e-12 { fast / slow } else { 1.0 }
-        } else {
-            1.0
-        };
-
-        let er_4h = if b4h.len() >= 4 {
-            efficiency_ratio(b4h.close, 12)
-        } else if b1h.len() >= 4 {
-            efficiency_ratio(b1h.close, 24)
-        } else {
-            0.5
-        };
-        let er_1h = if b1h.len() >= 4 {
-            efficiency_ratio(b1h.close, 12)
-        } else {
-            er_4h
-        };
-
-        let rsi_1h = if b1h.len() >= 3 {
-            rsi_last(b1h.close, 14)
-        } else if b4h.len() >= 3 {
-            rsi_last(b4h.close, 14)
-        } else {
-            50.0
-        };
-        let rsi_1h_prev = if b1h.len() >= 4 {
-            rsi_last(&b1h.close[..b1h.len() - 1], 14)
-        } else if b4h.len() >= 4 {
-            rsi_last(&b4h.close[..b4h.len() - 1], 14)
-        } else {
-            rsi_1h
-        };
-        let rsi_4h = if b4h.len() >= 3 {
-            rsi_last(b4h.close, 14)
-        } else {
-            rsi_1h
-        };
-
-        let close_loc = latest_close_loc(&b1h, &b4h, &b15, b15_fresh, cur_px);
-        let tr_ratio_1h = if b1h.len() >= 2 {
-            let i = b1h.len() - 1;
-            let tr = (b1h.high[i] - b1h.low[i])
-                .abs()
-                .max((b1h.high[i] - b1h.close[i - 1]).abs())
-                .max((b1h.low[i] - b1h.close[i - 1]).abs());
-            (tr / eff_atr_1h).clamp(0.0, 6.0)
-        } else {
-            1.0
-        };
-
-        let ema1h = compute_ema1h_set(b1h.close);
-        let ema4h = compute_ema4h_set(b4h.close);
-
-        let rs_score = 0.50 * (chg_24h_pct / daily_vol_pct)
-            + 0.30 * (chg_4h_pct / (daily_vol_pct * 0.45))
-            + 0.20 * (ret_5d_pct / (daily_vol_pct * 2.24));
-
-        let cs_norm_move = 0.45 * (chg_1h_pct / (daily_vol_pct * 0.25))
-            + 0.55 * (chg_4h_pct / (daily_vol_pct * 0.50));
-
-        let mut rv_steps = [0.0; RV_STEPS];
-        let mut has_rv_series = false;
-        if b1h.len() > RV_STEPS {
-            let n1 = b1h.len();
-            let start = n1 - 1 - RV_STEPS;
-            let step_vol = (eff_atr_1h / cur_px).max(0.0015);
-            for k in 0..RV_STEPS {
-                let c0 = b1h.close[start + k];
-                let c1 = if k + 1 == RV_STEPS {
-                    cur_px
-                } else {
-                    b1h.close[start + k + 1]
-                };
-                if c0.is_finite() && c1.is_finite() && c0 > 0.0 && c1 > 0.0 {
-                    rv_steps[k] = ((c1 - c0) / c0) / step_vol;
-                }
-            }
-            has_rv_series = true;
-        }
-
-        let vol_15m = if b15_fresh {
-            volume_ratio(b15.vol, 20)
-        } else {
-            0.0
-        };
-        let vol_ratio_1h_clean = diurnal_clean_volume_ratio_1h(b1h.vol);
-        let vol_ratio_4h_clean = diurnal_clean_volume_ratio_4h(b4h.vol);
-        let vol_ratio_max = vol_ratio_1h_clean.max(vol_ratio_4h_clean).max(vol_15m);
-        let vol_ratio_3b_1h = max_recent_diurnal_vol_ratio_1h(b1h.vol, 3);
-
-        pre[idx] = PreAsset {
-            has_data: true,
-            b15_fresh,
-            cur_px,
-            atr_1h,
-            eff_atr_1h,
-            atr_4h,
-            atr_comp_1h,
-            atr_comp_4h,
-            er_4h,
-            er_1h,
-            rsi_1h,
-            rsi_1h_prev,
-            rsi_4h,
-            close_loc,
-            tr_ratio_1h,
-            daily_vol_px,
-            daily_vol_pct,
-            chg_1h_pct,
-            chg_4h_pct,
-            chg_24h_pct,
-            l2_imbalance,
-            funding_rate: latest_funding_rate(&b1h, &b4h, q_opt),
-            oi_delta_4h_pct: latest_oi_delta_4h_pct(&b4h, &b1h),
-            vol_ratio_1h: vol_ratio_1h_clean,
-            vol_ratio_max,
-            vol_ratio_3b_1h,
-            ema1h,
-            ema4h,
-            rs_score,
-            rs_rank_24: idx + 1,
-            cs_norm_move,
-            has_rv_series,
-            rv_steps,
-        };
+        pre[idx] = build_pre_asset(&b15, &b1h, &b4h, q_opt, idx + 1);
     }
 
     // Pass 2: Cross-sectional 24-asset relative strength ranking (1 = strongest, 24 = weakest).
@@ -2207,9 +2372,10 @@ pub fn compute_all_alphas(
         let b1h = &views_1h[idx];
         let b4h = &views_4h[idx];
 
-        let (mut s0, is_wide_4h_break) = eval_intraday_momentum(b15, b1h, b4h, m);
+        let (mut s0, is_wide_4h_break) = eval_intraday_momentum(&ACTIVE_SWAPS[idx], b15, b1h, b4h, m);
         let mut s1 = eval_pullback_reclaim(b15, b1h, b4h, m);
-        let mut s2 = eval_squeeze_ignition(idx, b15, b1h, b4h, m, intel, intel_valid, genome);
+        let mut s2 =
+            eval_squeeze_ignition(&ACTIVE_SWAPS[idx], b15, b1h, b4h, m, intel, intel_valid, genome);
         let s3 = eval_trend_core(b1h, b4h, m);
         let (mut s4, rev_flush_sl_dist) =
             eval_cluster_rv(idx, b15, b1h, b4h, m, resid_z_all[idx], intel, intel_valid);
@@ -2261,6 +2427,15 @@ mod tests {
     use super::*;
     use crate::storage::MarketStore;
     use crate::types::{BarRecord, BarSeries, Genome, IntelSnapshot, LiveQuote, NUM_ACTIVE_SWAPS};
+
+    #[test]
+    fn core_keeps_its_symmetric_exhaustion_filters() {
+        for (dir, prev, now) in [(1.0, 66.0, 72.0), (-1.0, 34.0, 28.0)] {
+            let m = PreAsset { rsi_1h_prev: prev, rsi_1h: now, ..PreAsset::default() };
+            assert!(late_breakout(&m, dir, false));
+            assert!(!late_breakout(&m, dir, true));
+        }
+    }
 
     fn empty_store() -> MarketStore {
         let mk = |period_ms: i64| -> Vec<BarSeries> {

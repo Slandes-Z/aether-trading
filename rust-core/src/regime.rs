@@ -929,6 +929,43 @@ pub fn rank_entry_candidates_at(
     default_risk_pct: f64,
     cutoff_ts_ms: Option<i64>,
 ) -> Vec<EntryCandidate> {
+    rank_entry_candidates_with_dynamic(
+        alphas,
+        quotes,
+        &[],
+        &[],
+        &[],
+        intel,
+        regime,
+        bandit,
+        genome,
+        account,
+        positions,
+        portfolio_risk,
+        target_margin_usd,
+        default_risk_pct,
+        cutoff_ts_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rank_entry_candidates_with_dynamic(
+    alphas: &[AlphaOutput; 24],
+    quotes: &[Option<LiveQuote>; 24],
+    dyn_specs: &[&'static InstrumentSpec],
+    dyn_alphas: &[AlphaOutput],
+    dyn_quotes: &[(String, LiveQuote)],
+    intel: &IntelSnapshot,
+    regime: &RegimeSummary,
+    bandit: &BanditCusumState,
+    genome: &Genome,
+    account: &AccountState,
+    positions: &[OpenPosition],
+    portfolio_risk: &PortfolioRiskSnapshot,
+    target_margin_usd: f64,
+    default_risk_pct: f64,
+    cutoff_ts_ms: Option<i64>,
+) -> Vec<EntryCandidate> {
     let default_w = [0.24, 0.24, 0.20, 0.20, 0.12];
     let custom_genome_w = genome
         .weights
@@ -1010,10 +1047,28 @@ pub fn rank_entry_candidates_at(
         1.00
     };
 
-    let mut candidates = Vec::with_capacity(NUM_ACTIVE_SWAPS);
-
+    let mut items: Vec<(&InstrumentSpec, &AlphaOutput, Option<&LiveQuote>)> =
+        Vec::with_capacity(NUM_ACTIVE_SWAPS + dyn_specs.len());
     for (idx, spec) in ACTIVE_SWAPS.iter().enumerate() {
-        let alpha = &alphas[idx];
+        items.push((spec, &alphas[idx], quotes[idx].as_ref()));
+    }
+    for (k, &spec) in dyn_specs.iter().enumerate() {
+        if let Some(da) = dyn_alphas.get(k) {
+            if da.rationale == "INSUFFICIENT_BARS" {
+                continue;
+            }
+            let q_ref = dyn_quotes
+                .iter()
+                .find(|(id, _)| id == spec.inst_id)
+                .map(|(_, q)| q);
+            items.push((spec, da, q_ref));
+        }
+    }
+
+    let mut candidates = Vec::with_capacity(items.len());
+
+    for (spec, alpha, quote_opt) in items {
+        let idx = spec.idx;
         let cluster_reg = lookup_cluster_regime(regime, spec.cluster);
         let mut tilt = regime_alpha_tilt(cluster_reg);
         if alpha.scores[4].is_finite() && alpha.scores[4].abs() >= 11.0 {
@@ -1184,17 +1239,18 @@ pub fn rank_entry_candidates_at(
             if agree_strong < 2 {
                 raw_composite *= if agree_mild >= 2 { 0.74 } else { 0.62 };
             }
-            // 2. Symmetrical acute shock chasing guard:
-            //    - Never short BREAKOUT/CONTINUATION into the capitulation bottom of an acute `PANIC_FLUSH`!
-            //    - Never buy BREAKOUT/CONTINUATION into the blow-off top of a low-ER `SQUEEZE_EXPANSION_UP` spike!
-            if cluster_reg == "PANIC_FLUSH" && side == Side::Short && agree_strong < 4 {
-                raw_composite *= 0.52;
-            }
-            if cluster_reg == "SQUEEZE_EXPANSION_UP"
-                && side == Side::Long
-                && (er_val < 0.50 || agree_strong < 4)
-            {
-                raw_composite *= 0.52;
+            // Core 24 keeps the original exhaustion guard in both live scans and
+            // replay. A dynamic candidate uses its own confirmation rule.
+            let panic_short = cluster_reg == "PANIC_FLUSH" && side == Side::Short;
+            let squeeze_long = cluster_reg == "SQUEEZE_EXPANSION_UP" && side == Side::Long;
+            if idx < NUM_ACTIVE_SWAPS {
+                if (panic_short && agree_strong < 4)
+                    || (squeeze_long && (er_val < 0.50 || agree_strong < 4))
+                {
+                    raw_composite *= 0.52;
+                }
+            } else if (panic_short || squeeze_long) && er_val < 0.25 && agree_strong < 2 {
+                raw_composite *= 0.68;
             }
             // 3. Damp trend/breakout churn inside `CHOP_MEAN_REVERT` clusters unless asset itself has clean high-ER trend
             if cluster_reg == "CHOP_MEAN_REVERT" && !(er_val >= 0.44 && agree_strong >= 2) {
@@ -1207,7 +1263,7 @@ pub fn rank_entry_candidates_at(
 
         // Enforce strict causal quote timestamp filtering (reject quotes with ts_ms > cutoff_ts_ms!).
         let mut future_quote_blocked = false;
-        let causal_quote: Option<&LiveQuote> = match (&quotes[idx], cutoff_ts_ms) {
+        let causal_quote: Option<&LiveQuote> = match (quote_opt, cutoff_ts_ms) {
             (Some(q), Some(cutoff)) if cutoff > 0 && q.ts_ms > cutoff => {
                 future_quote_blocked = true;
                 None
@@ -1347,7 +1403,10 @@ pub fn rank_entry_candidates_at(
             base_req_rdy
         };
 
-        let sym_w = if genome.symbol_weights[idx].is_finite() && genome.symbol_weights[idx] > 0.0 {
+        let sym_w = if idx < NUM_ACTIVE_SWAPS
+            && genome.symbol_weights[idx].is_finite()
+            && genome.symbol_weights[idx] > 0.0
+        {
             genome.symbol_weights[idx].clamp(0.50, 1.50)
         } else {
             1.0
@@ -2026,5 +2085,116 @@ mod tests {
                 assert!(!c.veto_code.is_empty() && !c.skip_reason.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn core_exhaustion_guard_and_dynamic_spcx_ranking_are_independent() {
+        let _registry = crate::types::DYNAMIC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let eval_ts = 1_797_972_300_000_i64;
+        let mut alphas = make_alphas();
+        alphas[3].suggested_sl_dist_px = 0.006;
+
+        // Put CryptoMajor cluster into SQUEEZE_EXPANSION_UP (+7%..+9% 24h rally from post-chop low ER = 0.26)
+        for idx in 0..4 {
+            alphas[idx].chg_4h_pct = 4.8;
+            alphas[idx].chg_24h_pct = 7.8;
+            alphas[idx].er_4h = 0.26;
+        }
+        // SOL fires genuine multi-pillar breakout: INTRADAY_MOMENTUM = +20.0, SQUEEZE_IGNITION = +17.3
+        alphas[2].scores = [20.0, 0.0, 17.3, 4.0, 0.0];
+        alphas[2].rs_rank_24 = 2;
+
+        let quotes = make_quotes_at(eval_ts);
+        let intel = IntelSnapshot::default();
+        let reg = detect_regime_and_session(eval_ts, true, &alphas, &intel);
+        assert_eq!(
+            lookup_cluster_regime(&reg, ClusterId::CryptoMajor),
+            "SQUEEZE_EXPANSION_UP"
+        );
+
+        let spcx_spec = crate::types::register_dynamic_instrument(
+            "SPCX-USDT-SWAP",
+            "SPCX",
+            crate::types::AssetGroup::UsEquity,
+            ClusterId::MegaTech,
+            false,
+            1.0,
+            0.01,
+            0.01,
+            0.01,
+            5,
+        )
+        .unwrap();
+        crate::types::replace_active_dynamic_ids(vec![spcx_spec.inst_id], crate::rpc::now_epoch_ms() + 90_000);
+        let spcx_alpha = AlphaOutput {
+            scores: [18.5, 0.0, 15.8, 7.2, 0.0],
+            suggested_sl_dist_px: 4.5,
+            atr_1h: 2.2,
+            atr_4h: 4.1,
+            er_4h: 0.52,
+            rs_rank_24: 1,
+            chg_1h_pct: 4.6,
+            chg_4h_pct: 5.2,
+            chg_24h_pct: 5.4,
+            l2_imbalance: 0.25,
+            rationale: "[BREAKOUT] SPCX surge".to_string(),
+        };
+        let spcx_quotes = vec![(
+            "SPCX-USDT-SWAP".to_string(),
+            LiveQuote {
+                inst_id: "SPCX-USDT-SWAP".to_string(),
+                bid1: 159.40,
+                ask1: 159.44,
+                bid_sz1: 200.0,
+                ask_sz1: 200.0,
+                depth5_bid_usd: 150_000.0,
+                depth5_ask_usd: 100_000.0,
+                mark_px: 159.42,
+                last_px: 159.42,
+                open_24h: 151.20,
+                funding_rate: 0.0,
+                ts_ms: eval_ts,
+            },
+        )];
+
+        let account = AccountState {
+            total_eq_usd: 1_000.0,
+            avail_usdt_usd: 1_000.0,
+            ..AccountState::default()
+        };
+        let prisk = PortfolioRiskSnapshot {
+            dd_risk_mult: 1.0,
+            ..PortfolioRiskSnapshot::default()
+        };
+
+        let ranked = rank_entry_candidates_with_dynamic(
+            &alphas,
+            &quotes,
+            &[spcx_spec],
+            &[spcx_alpha],
+            &spcx_quotes,
+            &intel,
+            &reg,
+            &BanditCusumState::default(),
+            &Genome::default(),
+            &account,
+            &[],
+            &prisk,
+            0.0,
+            0.022,
+            Some(eval_ts),
+        );
+
+        let sol = ranked.iter().find(|c| c.inst_id == "SOL-USDT-SWAP").unwrap();
+        assert!(sol.readiness < 75.0, "unexpected core squeeze score: {}", sol.readiness);
+
+        let spcx = ranked.iter().find(|c| c.inst_id == "SPCX-USDT-SWAP").unwrap();
+        assert!(
+            spcx.actionable && spcx.readiness >= 75.0,
+            "SPCX dynamic candidate must score & size cleanly: rdy={:.1} skip={}",
+            spcx.readiness,
+            spcx.skip_reason
+        );
+        assert_eq!(spcx.sizing.leverage, 5);
     }
 }

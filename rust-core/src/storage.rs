@@ -11,7 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::json::escape_json;
 use crate::types::{
     ACTIVE_SWAPS, BAR_HEADER_BYTES, BAR_MAGIC, BAR_RECORD_BYTES, BarRecord, BarSeries,
-    NUM_ACTIVE_SWAPS,
+    InstrumentSpec, NUM_ACTIVE_SWAPS,
 };
 
 const BINARY_FORMAT_VERSION: u32 = 1;
@@ -482,19 +482,18 @@ pub fn read_bars_series_tail(
     })
 }
 
-/// Loads trailing `(max_15m, max_1h, max_4h)` bars for a single swap `swap_idx`, reusing `scratch_buf`.
-pub fn load_single_swap_tail(
+/// Loads trailing `(max_15m, max_1h, max_4h)` bars for an arbitrary `inst_id`, reusing `scratch_buf`.
+pub fn load_single_inst_tail(
     bars_dir: &Path,
-    swap_idx: usize,
+    inst_id: &str,
     max_15m: usize,
     max_1h: usize,
     max_4h: usize,
     scratch_buf: &mut Vec<u8>,
 ) -> Result<(BarSeries, BarSeries, BarSeries, usize), String> {
-    let spec = &ACTIVE_SWAPS[swap_idx];
-    let p_4h = bars_dir.join(format!("{}_4H.bin", spec.inst_id));
-    let p_1h = bars_dir.join(format!("{}_1H.bin", spec.inst_id));
-    let p_15m = bars_dir.join(format!("{}_15m.bin", spec.inst_id));
+    let p_4h = bars_dir.join(format!("{}_4H.bin", inst_id));
+    let p_1h = bars_dir.join(format!("{}_1H.bin", inst_id));
+    let p_15m = bars_dir.join(format!("{}_15m.bin", inst_id));
     let mut files_loaded = 0usize;
 
     let series_4h = if p_4h.is_file() {
@@ -545,6 +544,68 @@ pub fn load_single_swap_tail(
     };
 
     Ok((series_15m, series_1h, series_4h, files_loaded))
+}
+
+/// Loads trailing `(max_15m, max_1h, max_4h)` bars for a single swap `swap_idx`, reusing `scratch_buf`.
+pub fn load_single_swap_tail(
+    bars_dir: &Path,
+    swap_idx: usize,
+    max_15m: usize,
+    max_1h: usize,
+    max_4h: usize,
+    scratch_buf: &mut Vec<u8>,
+) -> Result<(BarSeries, BarSeries, BarSeries, usize), String> {
+    let spec = &ACTIVE_SWAPS[swap_idx];
+    load_single_inst_tail(bars_dir, spec.inst_id, max_15m, max_1h, max_4h, scratch_buf)
+}
+
+/// Appends or refreshes binary bar series for registered dynamic instruments (`spec.idx >= NUM_ACTIVE_SWAPS`).
+pub fn append_dynamic_bars_to_store(
+    store: &mut MarketStore,
+    bars_dir: &Path,
+    dyn_specs: &[&'static InstrumentSpec],
+) {
+    if dyn_specs.is_empty() {
+        return;
+    }
+    let max_idx = dyn_specs.iter().map(|s| s.idx).max().unwrap_or(0);
+    let target_len = (max_idx + 1).max(NUM_ACTIVE_SWAPS);
+    while store.bars_15m.len() < target_len {
+        store.bars_15m.push(BarSeries {
+            period_ms: PERIOD_15M_MS as i64,
+            ..Default::default()
+        });
+    }
+    while store.bars_1h.len() < target_len {
+        store.bars_1h.push(BarSeries {
+            period_ms: PERIOD_1H_MS as i64,
+            ..Default::default()
+        });
+    }
+    while store.bars_4h.len() < target_len {
+        store.bars_4h.push(BarSeries {
+            period_ms: PERIOD_4H_MS as i64,
+            ..Default::default()
+        });
+    }
+    if !bars_dir.is_dir() {
+        return;
+    }
+    let mut scratch = Vec::with_capacity(512 * BAR_RECORD_BYTES);
+    for spec in dyn_specs {
+        if spec.idx < NUM_ACTIVE_SWAPS {
+            continue;
+        }
+        if let Ok((s15, s1, s4, loaded)) =
+            load_single_inst_tail(bars_dir, spec.inst_id, 0, 0, 0, &mut scratch)
+        {
+            if loaded > 0 {
+                store.bars_15m[spec.idx] = s15;
+                store.bars_1h[spec.idx] = s1;
+                store.bars_4h[spec.idx] = s4;
+            }
+        }
+    }
 }
 
 /// Loads all 24 `ACTIVE_SWAPS` (`15m`, `1H`, `4H`) with optional per-timeframe tail limits (`0` = full history).

@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"time"
 
 	"aether-v9/pkg/contracts"
 )
@@ -91,13 +92,45 @@ var activeSwaps = [24]InstrumentSpec{
 	{Idx: 23, InstId: "COIN-USDT-SWAP", Base: "COIN", Group: GroupUsEquity, IsCryptoBeta: true, CtVal: 1.0, LotSz: 0.01, MinSz: 0.01, TickSz: 0.01, MaxLever: 5},
 }
 
-// LookupInstrument resolves an exact InstId or Base ticker across the 24 whitelisted swaps.
+// LookupInstrument resolves an exact InstId or Base ticker across Core-24 + registered dynamic linear USDT-SWAPs.
 func LookupInstrument(instId string) (InstrumentSpec, bool) {
 	s := strings.ToUpper(strings.TrimSpace(instId))
 	for _, sp := range activeSwaps {
 		if sp.InstId == s || sp.Base == s {
 			return sp, true
 		}
+	}
+	if dyn, ok := contracts.LookupDynamicInstrument(s); ok {
+		grp := GroupCrypto
+		switch strings.ToUpper(strings.TrimSpace(dyn.Group)) {
+		case "US_EQUITY":
+			grp = GroupUsEquity
+		case "METALS":
+			grp = GroupMetals
+		}
+		maxLev := dyn.MaxLever
+		if maxLev < 1 {
+			maxLev = 1
+		}
+		if maxLev > contracts.MaxStandardLeverage {
+			maxLev = contracts.MaxStandardLeverage
+		}
+		idx := dyn.Idx
+		if idx < len(activeSwaps) {
+			idx = len(activeSwaps)
+		}
+		return InstrumentSpec{
+			Idx:          idx,
+			InstId:       dyn.InstId,
+			Base:         dyn.Base,
+			Group:        grp,
+			IsCryptoBeta: dyn.IsCryptoBeta,
+			CtVal:        dyn.CtVal,
+			LotSz:        dyn.LotSz,
+			MinSz:        dyn.MinSz,
+			TickSz:       dyn.TickSz,
+			MaxLever:     maxLev,
+		}, true
 	}
 	return InstrumentSpec{}, false
 }
@@ -373,8 +406,17 @@ func ComputePortfolioRisk(acct contracts.AccountState, positions []contracts.Tra
 		trimmed := strings.TrimSpace(pos.InstId)
 		spec, hasSpec := LookupInstrument(trimmed)
 		if hasSpec {
-			if !seenKnown[spec.Idx] {
-				seenKnown[spec.Idx] = true
+			isNewSlot := false
+			if spec.Idx >= 0 && spec.Idx < len(seenKnown) {
+				if !seenKnown[spec.Idx] {
+					seenKnown[spec.Idx] = true
+					isNewSlot = true
+				}
+			} else if !seenUnknown[spec.InstId] {
+				seenUnknown[spec.InstId] = true
+				isNewSlot = true
+			}
+			if isNewSlot {
 				totalSlots++
 				switch spec.Group {
 				case GroupCrypto:
@@ -532,8 +574,17 @@ func ComputePortfolioRisk(acct contracts.AccountState, positions []contracts.Tra
 			continue
 		}
 		if spec, ok := LookupInstrument(trimmed); ok {
-			if !seenKnown[spec.Idx] {
-				seenKnown[spec.Idx] = true
+			isNewSlot := false
+			if spec.Idx >= 0 && spec.Idx < len(seenKnown) {
+				if !seenKnown[spec.Idx] {
+					seenKnown[spec.Idx] = true
+					isNewSlot = true
+				}
+			} else if !seenUnknown[spec.InstId] {
+				seenUnknown[spec.InstId] = true
+				isNewSlot = true
+			}
+			if isNewSlot {
 				totalSlots++
 				switch spec.Group {
 				case GroupCrypto:
@@ -697,9 +748,13 @@ func SolveEntrySizing(
 	if !okSpec || spec.CtVal <= 0 || spec.LotSz <= 0 || spec.MinSz <= 0 || spec.TickSz <= 0 {
 		return blockedPlan(
 			"NOT_WHITELISTED",
-			fmt.Sprintf("Instrument %q is outside the 24 whitelisted GLOBAL_1X_SWAPS.", instId),
+			fmt.Sprintf("Instrument %q has no valid Core-24 or dynamic contract specification.", instId),
 			0, slPx, tpPx, 0, 0, 0, 0, 0, 0, 0,
 		)
+	}
+
+	if !contracts.IsCore24Swap(spec.InstId) && !contracts.DynamicEntryAllowed(spec.InstId, time.Now().UnixMilli()) {
+		return blockedPlan("DYNAMIC_ENTRY_BLOCKED", "New dynamic entries require explicit opt-in and fresh catalog and active pool membership.", 0, slPx, tpPx, 0, 0, 0, 0, 0, 0, 0)
 	}
 
 	sideSign, _, okSide := parseSideSign(side)

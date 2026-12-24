@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"aether-v9/pkg/contracts"
+	"aether-v9/pkg/ledger"
 	"aether-v9/pkg/sentinel"
 )
 
@@ -1013,6 +1014,10 @@ func (s *Server) buildDashboardData(nowMs int64) dashboardResponse {
 	}
 
 	mandateStatus := firstNonEmpty(asString(nestedGet(portfolioMap, "mandate", "status")), "UNKNOWN")
+	if ledger.NewManager(s.rootDir, s.cfg).OrderReviewRequired() {
+		mandateStatus = ledger.OrderStatusUnknown
+		addErr(ledger.OrderReviewMessage)
+	}
 	if pilotActive && liveAcct.KillSwitch {
 		mandateStatus = "KILL_SWITCH"
 	}
@@ -1223,7 +1228,13 @@ func computeLiveRiskView(totalEqUsd float64, positions []contracts.TrackedPositi
 			riskUsd = notional * 0.20
 		}
 		totalRiskUsd += riskUsd
-		if cryptoBetaSet[p.InstId] {
+		isCb := cryptoBetaSet[p.InstId]
+		if !isCb {
+			if dyn, ok := contracts.LookupDynamicInstrument(p.InstId); ok {
+				isCb = dyn.IsCryptoBeta
+			}
+		}
+		if isCb {
 			if isLong {
 				cbLongUsd += riskUsd
 			} else {
@@ -2280,12 +2291,7 @@ func (s *Server) fallbackAccountStateFromDisk() contracts.AccountState {
 	acct := contracts.AccountState{
 		InFlightOpenSymbols: []string{},
 	}
-	if _, err := os.Stat(filepath.Join(legacyStateDir, "KILL_SWITCH")); err == nil {
-		acct.KillSwitch = true
-	}
-	if _, err := os.Stat(filepath.Join(legacyStateDir, "PAUSE_ENTRIES")); err == nil {
-		acct.PauseEntries = true
-	}
+	ledger.NewManager(s.rootDir, s.cfg).RefreshSentinelFlags(&acct)
 	if nav := readOptionalMap(legacyStateDir, "nav_ledger.json", nil); nav != nil {
 		acct.UnitNav = floatOrZero(asFloatPtr(nav["unitNav"]))
 		acct.PeakUnitNav = floatOrZero(asFloatPtr(nav["peakUnitNav"]))
@@ -2388,6 +2394,9 @@ func (s *Server) cfgAccountUID() string {
 func instCtVal(instId string) float64 {
 	if v, ok := swapCtVal[instId]; ok && v > 0 {
 		return v
+	}
+	if dyn, ok := contracts.LookupDynamicInstrument(instId); ok && dyn.CtVal > 0 {
+		return dyn.CtVal
 	}
 	return 1.0
 }

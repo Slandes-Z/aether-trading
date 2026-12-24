@@ -22,6 +22,7 @@
   },
   "autonomous": {
     "executionMode": "paused",
+    "allowDynamicEntries": false,
     "autoExecuteEntries": true,
     "usOpenEntryScanIntervalSec": 60,
     "offHoursEntryScanIntervalSec": 3600,

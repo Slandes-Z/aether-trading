@@ -106,3 +106,16 @@ test('verification never accepts or overwrites a previous report when the fresh 
   assert(result.checks.some(c => c.id === 'BT_FRESH_REPLAY' && c.status === 'FAIL'));
   assert.equal(fs.readFileSync(report, 'utf8'), 'old report must not be read');
 });
+
+test('agent instructions, native binaries and acceptance agree on the governed floor hash', () => {
+  const read = name => fs.readFileSync(path.join(repo, name), 'utf8');
+  const { floorsSha256 } = JSON.parse(read('state/governance.json'));
+  assert.match(floorsSha256, /^[0-9a-f]{64}$/);
+  for (const name of [
+    'AGENTS.md', 'PLAYBOOK_V10.md', 'docs/AI_AGENT_GUIDE.md',
+    'go-gateway/pkg/contracts/types.go', 'rust-core/src/types.rs',
+    'scripts/v10_acceptance_verify.mjs', 'backtest/v10_acceptance_backtest.mjs',
+  ]) {
+    assert.ok(read(name).includes(floorsSha256), name + ' needs the current floor hash');
+  }
+});

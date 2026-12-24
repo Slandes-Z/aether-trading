@@ -55,11 +55,11 @@ func ReadConfig(rootDir, cfgPath string) (contracts.V9Config, error) {
 func ExecutionTarget(cfg *contracts.V9Config) string {
 	switch cfg.Autonomous.ExecutionMode {
 	case "sim":
-		return "sim"
+		return fmt.Sprintf("sim:dynamic=%t", cfg.Autonomous.AllowDynamicEntries)
 	case "live":
 		if okxexec.ValidUID(cfg.Account.UID) {
 			profile := strings.TrimSpace(cfg.Account.Profile)
-			return fmt.Sprintf("live:%x", sha256.Sum256([]byte(profile+"\x00"+cfg.Account.UID)))
+			return fmt.Sprintf("live:%x:dynamic=%t", sha256.Sum256([]byte(profile+"\x00"+cfg.Account.UID)), cfg.Autonomous.AllowDynamicEntries)
 		}
 	}
 	return ""

@@ -25,8 +25,12 @@ import (
 const (
 	exitWakeCooldownMs         int64 = 5 * 60 * 1000  // 5 minutes per symbol for WAKE_AI exit decisions
 	candidateWakeCooldownMs    int64 = 15 * 60 * 1000 // 15 minutes per symbol+side for CANDIDATE_READY wakes
-	anomalyWakeCooldownMs      int64 = 5 * 60 * 1000  // 5 minutes per P0 anomaly key
-	actionErrRetryBackoffMs    int64 = 3 * 1000       // 3 seconds retry backoff on failed order execution
+	anomalyWakeCooldownMs       int64   = 5 * 60 * 1000  // 5 minutes per P0 anomaly key
+	marketAnomalyWakeCooldownMs int64   = 15 * 60 * 1000 // 15 minutes per symbol for 15m/ATR price shock wakes
+	market24hWakeCooldownMs     int64   = 30 * 60 * 1000 // 30 minutes per symbol for 24h shock wakes
+	market24hShockPct           float64 = 4.0            // >= 4.0% intraday/24h displacement emits MARKET_ANOMALY
+	market24hRealertStepPct     float64 = 1.5            // re-alert early if 24h move extends by >= 1.5% further
+	actionErrRetryBackoffMs     int64   = 3 * 1000       // 3 seconds retry backoff on failed order execution
 	postCloseEntrySettleMs     int64 = 3 * 1000       // 3 seconds post-close settlement guard before new entry
 	perInstEntryCooldownMs     int64 = 60 * 1000      // 60 seconds per-instrument re-entry cooldown
 	regimeShiftEvoCooldownMs   int64 = 30 * 60 * 1000 // 30 minutes cooldown between extra regime-shift evolutions
@@ -108,6 +112,14 @@ func toUsEasternFallback(utc time.Time) time.Time {
 func getPilotSpec(instId string) pilotInstSpec {
 	if s, ok := pilotSpecs[instId]; ok {
 		return s
+	}
+	if dyn, ok := contracts.LookupDynamicInstrument(instId); ok {
+		return pilotInstSpec{
+			CtVal:  dyn.CtVal,
+			LotSz:  dyn.LotSz,
+			MinSz:  dyn.MinSz,
+			TickSz: dyn.TickSz,
+		}
 	}
 	return pilotInstSpec{CtVal: 1.0, LotSz: 0.01, MinSz: 0.01, TickSz: 0.01}
 }
@@ -197,10 +209,11 @@ type Pilot struct {
 	prevSlStreakPaused   bool
 	evoInFlight          bool
 
-	exitWakeCooldown    map[string]int64
-	candWakeCooldown    map[string]int64
-	anomalyWakeCooldown map[string]int64
-	errRetryCooldown    map[string]int64
+	exitWakeCooldown     map[string]int64
+	candWakeCooldown     map[string]int64
+	anomalyWakeCooldown  map[string]int64
+	marketAnomalyLastPct map[string]float64
+	errRetryCooldown     map[string]int64
 }
 
 func NewPilot(
@@ -237,10 +250,11 @@ func NewPilot(
 		barMetrics:          make(map[string]cachedBarMetric, 24),
 		anomalyScanCooldown: map[string]int64{},
 		entryInstCooldown:   map[string]int64{},
-		exitWakeCooldown:    map[string]int64{},
-		candWakeCooldown:    map[string]int64{},
-		anomalyWakeCooldown: map[string]int64{},
-		errRetryCooldown:    map[string]int64{},
+		exitWakeCooldown:     map[string]int64{},
+		candWakeCooldown:     map[string]int64{},
+		anomalyWakeCooldown:  map[string]int64{},
+		marketAnomalyLastPct: map[string]float64{},
+		errRetryCooldown:     map[string]int64{},
 	}
 }
 
@@ -477,14 +491,31 @@ func (p *Pilot) readLiveMarketFromDisk() (contracts.LiveMarketFile, int64, bool)
 	return out, st.ModTime().UnixNano(), true
 }
 
+func (p *Pilot) trackedSwapListLocked() []string {
+	p.stateMu.RLock()
+	openIds := make([]string, 0, len(p.latestPositions))
+	for _, pos := range p.latestPositions {
+		if pos.Contracts > 0 && pos.InstId != "" {
+			openIds = append(openIds, pos.InstId)
+		}
+	}
+	p.stateMu.RUnlock()
+	return contracts.TrackedSwapIds(openIds...)
+}
+
 func (p *Pilot) refreshCachedBarMetricsLocked(nowMs int64) {
 	if p.lastBarMetricsLoadMs > 0 && (nowMs-p.lastBarMetricsLoadMs) < barMetricsRefreshMs {
 		return
 	}
 	p.lastBarMetricsLoadMs = nowMs
+	stateRel := "state/v9"
+	if p.cfg != nil && strings.TrimSpace(p.cfg.Paths.StateDir) != "" {
+		stateRel = p.cfg.Paths.StateDir
+	}
+	_ = contracts.LoadDynamicInstrumentsFile(filepath.Join(p.resolvePath(stateRel, "state/v9"), "dynamic_instruments.json"))
 	barsDir := p.barsDirPath()
 
-	for _, instId := range contracts.ActiveSwaps24 {
+	for _, instId := range p.trackedSwapListLocked() {
 		var m cachedBarMetric
 		// Read latest 15m bar for 15m open & freshest close
 		if recs15 := readTailBarRecords(filepath.Join(barsDir, instId+"_15m.bin"), 98); len(recs15) > 0 {
@@ -607,7 +638,7 @@ func readTailBarRecords(path string, maxTail int) []contracts.BarRecord {
 }
 
 func (p *Pilot) backfillMissingQuotesLocked(quotes map[string]contracts.LiveQuote) {
-	for _, instId := range contracts.ActiveSwaps24 {
+	for _, instId := range p.trackedSwapListLocked() {
 		q, exists := quotes[instId]
 		if exists && q.MarkPx > 0 && q.Bid1 > 0 && q.Ask1 > 0 {
 			continue
@@ -642,8 +673,10 @@ func (p *Pilot) backfillMissingQuotesLocked(quotes map[string]contracts.LiveQuot
 // detectMarketAnomalyLocked checks all 24 live quotes on every 2s tick for:
 // 1. 15-minute price displacement >= anomalyMove15mPct (default 1.8%)
 // 2. 15-minute price displacement >= anomalyAtr1hMult * ATR_1H (default 1.5 * ATR_1H)
-// 3. L2 depth-5 orderbook imbalance spike >= anomalyL2Imbalance (default 0.72)
-func (p *Pilot) detectMarketAnomalyLocked(nowMs int64, quotes map[string]contracts.LiveQuote) (bool, string, bool) {
+// 3. Intraday/24h price shock >= 4.0% from Open24h (catches multi-hour selloffs/rallies)
+// 4. L2 depth-5 orderbook imbalance spike >= anomalyL2Imbalance (default 0.72, internal scan trigger only)
+// Price shocks (1, 2, 3) also emit cooldown-throttled HIGH-priority MARKET_ANOMALY wake events.
+func (p *Pilot) detectMarketAnomalyLocked(nowMs int64, nowIso string, quotes map[string]contracts.LiveQuote) (bool, string, bool, []contracts.WakeEvent) {
 	moveThreshPct := 1.8
 	atrMultThresh := 1.5
 	l2ImbThresh := 0.72
@@ -669,8 +702,9 @@ func (p *Pilot) detectMarketAnomalyLocked(nowMs int64, quotes map[string]contrac
 	triggered := false
 	triggerDesc := ""
 	isVolJump := false
+	var anomalyWakes []contracts.WakeEvent
 
-	for _, instId := range contracts.ActiveSwaps24 {
+	for _, instId := range p.trackedSwapListLocked() {
 		q, ok := quotes[instId]
 		if !ok {
 			continue
@@ -708,30 +742,121 @@ func (p *Pilot) detectMarketAnomalyLocked(nowMs int64, quotes map[string]contrac
 		hist = append(hist, quotePoint{tsMs: nowMs, px: px})
 		p.quoteHistory[instId] = hist
 
-		if triggered {
-			continue
+		open24h := q.Open24h
+		if open24h <= 0 {
+			open24h = bm.open24hPx
 		}
-		if lastTrig, seen := p.anomalyScanCooldown[instId]; seen && (nowMs-lastTrig) < cooldownMs {
-			continue
+		move24hPct := 0.0
+		has24h := open24h > 0
+		if has24h {
+			move24hPct = ((px - open24h) / open24h) * 100.0
 		}
 
+		scanReady := true
+		if lastTrig, seen := p.anomalyScanCooldown[instId]; seen && (nowMs-lastTrig) < cooldownMs {
+			scanReady = false
+		}
+
+		priceShock15m := false
 		if ref15mPx > 0 {
-			absDiff := math.Abs(px - ref15mPx)
-			movePct := (absDiff / ref15mPx) * 100.0
-			if movePct >= moveThreshPct {
-				p.anomalyScanCooldown[instId] = nowMs
-				triggered = true
-				isVolJump = movePct >= moveThreshPct*1.5
-				triggerDesc = fmt.Sprintf("ANOMALY_15M_MOVE:%s:%.2f%%", instId, movePct)
-				continue
+			signedDiff := px - ref15mPx
+			absDiff := math.Abs(signedDiff)
+			signedMove15mPct := (signedDiff / ref15mPx) * 100.0
+			movePct := math.Abs(signedMove15mPct)
+			hit15mPct := movePct >= moveThreshPct
+			hitAtr := bm.atr1hPx > 0 && absDiff >= atrMultThresh*bm.atr1hPx
+			if hit15mPct || hitAtr {
+				priceShock15m = true
+				if scanReady && !triggered {
+					p.anomalyScanCooldown[instId] = nowMs
+					triggered = true
+					if hit15mPct {
+						isVolJump = movePct >= moveThreshPct*1.5
+						triggerDesc = fmt.Sprintf("ANOMALY_15M_MOVE:%s:%.2f%%", instId, movePct)
+					} else {
+						isVolJump = absDiff >= 2.2*bm.atr1hPx
+						triggerDesc = fmt.Sprintf("ANOMALY_ATR1H_SPIKE:%s:%.2fxATR", instId, absDiff/bm.atr1hPx)
+					}
+				}
+				wakeKey := "MKT15M:" + instId
+				if lastWake, seen := p.anomalyWakeCooldown[wakeKey]; !seen || (nowMs-lastWake) >= marketAnomalyWakeCooldownMs {
+					p.anomalyWakeCooldown[wakeKey] = nowMs
+					dir := "SURGE"
+					if signedDiff < 0 {
+						dir = "DROP"
+					}
+					atrTag := ""
+					if hitAtr {
+						atrTag = fmt.Sprintf(" (%.2fxATR)", absDiff/bm.atr1hPx)
+					}
+					h24Tag := ""
+					if has24h {
+						h24Tag = fmt.Sprintf(" 24h=%+.2f%%", move24hPct)
+					}
+					newsTag := ""
+					if p.feed != nil {
+						if cat := p.feed.LatestCatalystFor(instId); cat != "" {
+							newsTag = " | news=" + cat
+						}
+					}
+					anomalyWakes = append(anomalyWakes, contracts.WakeEvent{
+						TsMs:     nowMs,
+						TsIso:    nowIso,
+						Kind:     "MARKET_ANOMALY",
+						Priority: "HIGH",
+						InstId:   instId,
+						Summary: fmt.Sprintf(
+							"MARKET_ANOMALY %s %s 15m=%+.2f%%%s%s px=%.6g ref15m=%.6g%s",
+							instId, dir, signedMove15mPct, atrTag, h24Tag, px, ref15mPx, newsTag,
+						),
+					})
+				}
 			}
-			if bm.atr1hPx > 0 && absDiff >= atrMultThresh*bm.atr1hPx {
-				p.anomalyScanCooldown[instId] = nowMs
-				triggered = true
-				isVolJump = absDiff >= 2.2*bm.atr1hPx
-				triggerDesc = fmt.Sprintf("ANOMALY_ATR1H_SPIKE:%s:%.2fxATR", instId, absDiff/bm.atr1hPx)
-				continue
+		}
+
+		// Multi-hour / intraday shock (>= 4.0% from Open24h) even if 15m steps were gradual.
+		if !priceShock15m && has24h && math.Abs(move24hPct) >= market24hShockPct {
+			wakeKey := "MKT24H:" + instId
+			lastWake, seenWake := p.anomalyWakeCooldown[wakeKey]
+			lastPct, seenPct := p.marketAnomalyLastPct[instId]
+			extendedFurther := seenPct &&
+				((move24hPct > 0 && lastPct > 0) || (move24hPct < 0 && lastPct < 0)) &&
+				(math.Abs(move24hPct)-math.Abs(lastPct)) >= market24hRealertStepPct
+			if !seenWake || (nowMs-lastWake) >= market24hWakeCooldownMs || extendedFurther {
+				p.anomalyWakeCooldown[wakeKey] = nowMs
+				p.marketAnomalyLastPct[instId] = move24hPct
+				if scanReady && !triggered {
+					p.anomalyScanCooldown[instId] = nowMs
+					triggered = true
+					isVolJump = math.Abs(move24hPct) >= 5.5
+					triggerDesc = fmt.Sprintf("ANOMALY_24H_SHOCK:%s:%+.2f%%", instId, move24hPct)
+				}
+				dir := "SURGE"
+				if move24hPct < 0 {
+					dir = "DROP"
+				}
+				newsTag := ""
+				if p.feed != nil {
+					if cat := p.feed.LatestCatalystFor(instId); cat != "" {
+						newsTag = " | news=" + cat
+					}
+				}
+				anomalyWakes = append(anomalyWakes, contracts.WakeEvent{
+					TsMs:     nowMs,
+					TsIso:    nowIso,
+					Kind:     "MARKET_ANOMALY",
+					Priority: "HIGH",
+					InstId:   instId,
+					Summary: fmt.Sprintf(
+						"MARKET_ANOMALY %s %s 24h=%+.2f%% px=%.6g open24h=%.6g%s",
+						instId, dir, move24hPct, px, open24h, newsTag,
+					),
+				})
 			}
+		}
+
+		if triggered || !scanReady {
+			continue
 		}
 
 		totDepth := q.Depth5BidUsd + q.Depth5AskUsd
@@ -747,7 +872,7 @@ func (p *Pilot) detectMarketAnomalyLocked(nowMs int64, quotes map[string]contrac
 		}
 	}
 
-	return triggered, triggerDesc, isVolJump
+	return triggered, triggerDesc, isVolJump, anomalyWakes
 }
 
 // bootstrapSimIfNeeded seeds `okxexec.Adapter`'s deterministic sim state when a test or sandbox
@@ -1181,7 +1306,16 @@ func (p *Pilot) StepOnce(ctx context.Context, forceAccountSync bool) (*contracts
 		p.backfillMissingQuotesLocked(mkt.Quotes)
 	}
 
-	anomalyTriggered, anomalyDesc, isVolJump := p.detectMarketAnomalyLocked(nowMs, mkt.Quotes)
+	anomalyTriggered, anomalyDesc, isVolJump, anomalyWakes := p.detectMarketAnomalyLocked(nowMs, nowIso, mkt.Quotes)
+	if p.feed != nil {
+		if newsWakes := p.feed.DrainNewsWakeEvents(); len(newsWakes) > 0 {
+			anomalyWakes = append(anomalyWakes, newsWakes...)
+			if !anomalyTriggered {
+				anomalyTriggered = true
+				anomalyDesc = "NEWS_CATALYST:" + newsWakes[0].InstId
+			}
+		}
+	}
 
 	p.stateMu.RLock()
 	cachedScan := p.latestScan
@@ -1199,9 +1333,10 @@ func (p *Pilot) StepOnce(ctx context.Context, forceAccountSync bool) (*contracts
 	evoBoundaryDue := (nowMs/period4hMs) > p.lastEvo4hSlot || (nowMs/periodDayMs) > p.lastEvoDailySlot
 
 	// Lightweight 2s flat-idle shortcut: when flat, no forced sync, no scheduled entry scan,
-	// no 15m/ATR/L2 market anomaly, and no 4H/24H evolution boundary, return cached snapshot immediately.
+	// no 15m/ATR/L2 market anomaly, no pending MARKET_ANOMALY wakes, and no 4H/24H evolution boundary,
+	// return cached snapshot immediately.
 	accountUnknown := lastSyncMs == 0 && p.writesEnabled()
-	if len(positions) == 0 && !accountUnknown && !forceAccountSync && !simMarketUpdated && !scheduledEntryScanDue && !anomalyTriggered && !evoBoundaryDue && cachedScan != nil {
+	if len(positions) == 0 && !accountUnknown && !forceAccountSync && !simMarketUpdated && !scheduledEntryScanDue && !anomalyTriggered && len(anomalyWakes) == 0 && !evoBoundaryDue && cachedScan != nil {
 		return cachedScan, nil
 	}
 
@@ -1273,6 +1408,9 @@ func (p *Pilot) StepOnce(ctx context.Context, forceAccountSync bool) (*contracts
 	}
 
 	var pendingWakes []contracts.WakeEvent
+	if len(anomalyWakes) > 0 {
+		pendingWakes = append(pendingWakes, anomalyWakes...)
+	}
 
 	// Section 2.3 Circuit Breaker 1: TWR Drawdown >= 20.0% -> immediate 100% flatten-all + persistent manual confirmation latch!
 	effDdPct := riskcheck.EffectiveTwrDdPct(acct)
@@ -1303,13 +1441,14 @@ func (p *Pilot) StepOnce(ctx context.Context, forceAccountSync bool) (*contracts
 					continue
 				}
 				reason := fmt.Sprintf("DD_20PCT_EMERGENCY_FLATTEN: accountDdPct=%.2f%% >= 20.00%%", effDdPct)
-				if p.led != nil {
-					p.led.RecordPendingExitReason(pos.InstId, reason, "")
+				if p.led != nil && p.led.PendingClose(pos.InstId) {
+					continue
 				}
 				actCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
-				_, execErr := p.okx.CloseOrReducePosition(actCtx, pos.InstId, pos.Side, pos.Contracts)
+				_, execErr := SubmitClose(actCtx, p.okx, p.led, pos.InstId, pos.Side, pos.Contracts, reason)
 				cancel()
 				if execErr != nil {
+					invalidateAccount()
 					log.Printf("[v9-sentinel] DD_20PCT_EMERGENCY_FLATTEN close failed for %s: %v", pos.InstId, execErr)
 					continue
 				}
@@ -1655,14 +1794,15 @@ func (p *Pilot) StepOnce(ctx context.Context, forceAccountSync bool) (*contracts
 					acct.Dd20FlattenPaused = true
 					acct.PauseEntries = true
 				}
-				if p.led != nil {
-					p.led.RecordPendingExitReason(pos.InstId, act.Reason, "")
+				if p.led != nil && p.led.PendingClose(pos.InstId) {
+					continue
 				}
 				closeSz := pos.Contracts
 				actCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
-				_, execErr := p.okx.CloseOrReducePosition(actCtx, pos.InstId, pos.Side, closeSz)
+				_, execErr := SubmitClose(actCtx, p.okx, p.led, pos.InstId, pos.Side, closeSz, act.Reason)
 				cancel()
 				if execErr != nil {
+					invalidateAccount()
 					p.errRetryCooldown[retryKey] = nowMs
 					log.Printf("[v9-sentinel] FULL_CLOSE failed for %s (sz=%.6g): %v", pos.InstId, closeSz, execErr)
 					continue
@@ -1776,6 +1916,9 @@ func (p *Pilot) StepOnce(ctx context.Context, forceAccountSync bool) (*contracts
 			if !cand.Actionable || !cand.Sizing.Allowed {
 				continue
 			}
+			if !contracts.IsCore24Swap(cand.InstId) && !contracts.DynamicEntryAllowed(cand.InstId, time.Now().UnixMilli()) {
+				continue
+			}
 			if heldSet[cand.InstId] {
 				continue
 			}
@@ -1882,119 +2025,17 @@ func (p *Pilot) StepOnce(ctx context.Context, forceAccountSync bool) (*contracts
 				setupFam = "OPPORTUNITY"
 			}
 			entryReason := fmt.Sprintf("[%s] rdy=%.1f fc=%+.2f | %s", setupFam, cand.Readiness, cand.CompositeForecast, cand.Rationale)
-			clOrdId := fmt.Sprintf("v10a%d", time.Now().UnixNano()/1e6)
-
-			okxOpenSide := "buy"
-			if strings.EqualFold(cand.Side, "short") {
-				okxOpenSide = "sell"
-			}
-			_ = p.led.RecordOrderIntent(ledger.OrderIntentRecord{
-				ClOrdId:         clOrdId,
-				InstId:          cand.InstId,
-				Sleeve:          "PERP",
-				Side:            okxOpenSide,
-				PosSide:         strings.ToLower(cand.Side),
-				OrdType:         "limit",
-				IntentClass:     "RISK_INCREASING",
-				Action:          "OPEN_PERP",
-				ReduceOnly:      false,
-				Status:          "SUBMITTED",
-				TargetContracts: verifiedPlan.Contracts,
-				LimitTick:       verifiedPlan.LimitPx,
-				StopTick:        verifiedPlan.SlPx,
-				StopDistPx:      math.Abs(verifiedPlan.LimitPx - verifiedPlan.SlPx),
-				StopDistPct:     verifiedPlan.StopDistPct,
-				Leverage:        verifiedPlan.Leverage,
-				MarginUsd:       verifiedPlan.MarginUsd,
-				MaxRiskUsd:      verifiedPlan.RiskUsd,
-				RiskPct:         verifiedPlan.RiskPct,
-				GenomeId:        genomeId,
-				Generation:      resp.ActiveGeneration,
-				EntryReason:     entryReason,
-				CreatedAtMs:     nowMs,
-				UpdatedAtMs:     nowMs,
-			})
-
-			execCtx, execCancel := context.WithTimeout(okxexec.WithInstId(ctx, cand.InstId), 15*time.Second)
-			receipt, openErr := p.okx.OpenPositionForInst(execCtx, cand.InstId, verifiedPlan, cand.Side, clOrdId)
-			execCancel()
+			clOrdId := fmt.Sprintf("v10a%d", time.Now().UnixNano())
+			_, tracked, openErr := SubmitEntry(ctx, p.okx, p.led, verifiedPlan, contracts.TrackedPosition{
+				InstId: cand.InstId, Side: strings.ToLower(cand.Side), Profile: profile,
+				GenomeId: genomeId, Generation: resp.ActiveGeneration, SetupFamily: setupFam,
+				IsAPlus: cand.IsAPlus, StallHoursLimit: defaultStallHoursForProfile(profile),
+				EntryReason: entryReason,
+			}, clOrdId)
 			if openErr != nil {
-				_ = p.led.RecordOrderIntent(ledger.OrderIntentRecord{
-					ClOrdId:     clOrdId,
-					InstId:      cand.InstId,
-					Sleeve:      "PERP",
-					Side:        okxOpenSide,
-					PosSide:     strings.ToLower(cand.Side),
-					IntentClass: "RISK_INCREASING",
-					Action:      "OPEN_PERP",
-					Status:      "FAILED",
-					GenomeId:    genomeId,
-					EntryReason: entryReason,
-					LastError:   openErr.Error(),
-					UpdatedAtMs: time.Now().UTC().UnixMilli(),
-				})
-				// A timed-out submission may have filled. Reconcile before another attempt.
 				invalidateAccount()
 				log.Printf("[v9-sentinel] autonomous OPEN failed for %s %s: %v", cand.InstId, cand.Side, openErr)
 				break
-			}
-
-			entryPx := receipt.FillPx
-			if entryPx <= 0 {
-				entryPx = verifiedPlan.LimitPx
-			}
-			qty := receipt.FillSz
-			if qty <= 0 {
-				qty = verifiedPlan.Contracts
-			}
-			algoIds := receipt.AlgoIds
-			if len(algoIds) == 0 && receipt.AlgoId != "" {
-				algoIds = []string{receipt.AlgoId}
-			}
-			slCov := 0.0
-			if len(algoIds) > 0 {
-				slCov = qty
-			}
-			initRiskDist := math.Abs(entryPx - verifiedPlan.SlPx)
-			stopDistPct := verifiedPlan.StopDistPct
-			if stopDistPct <= 0 && entryPx > 0 {
-				stopDistPct = initRiskDist / entryPx
-			}
-
-			tracked := contracts.TrackedPosition{
-				InstId:             cand.InstId,
-				Side:               strings.ToLower(cand.Side),
-				Contracts:          qty,
-				EntryPx:            entryPx,
-				MarkPx:             entryPx,
-				MarginUsd:          verifiedPlan.MarginUsd,
-				Leverage:           verifiedPlan.Leverage,
-				EntryRiskPct:       verifiedPlan.RiskPct,
-				StopDistPct:        stopDistPct,
-				LiqPx:              verifiedPlan.LiqPx,
-				CurrentSlPx:        verifiedPlan.SlPx,
-				CurrentTpPx:        verifiedPlan.TpPx,
-				InitialRiskDistPx:  initRiskDist,
-				BestPx:             entryPx,
-				WorstPx:            entryPx,
-				SlCoveredContracts: slCov,
-				SlAlgoId:           receipt.AlgoId,
-				SlAlgoIds:          algoIds,
-				OpenedAtMs:         time.Now().UTC().UnixMilli(),
-				Profile:            profile,
-				GenomeId:           genomeId,
-				Generation:         resp.ActiveGeneration,
-				SetupFamily:        setupFam,
-				IsAPlus:            cand.IsAPlus,
-				StallHoursLimit:    defaultStallHoursForProfile(profile),
-				EntryReason:        entryReason,
-			}
-			recClOrdId := receipt.ClOrdId
-			if recClOrdId == "" {
-				recClOrdId = clOrdId
-			}
-			if regErr := p.led.RegisterOpenedPosition(tracked, recClOrdId, receipt.OrdId); regErr != nil {
-				log.Printf("[v9-sentinel] warning RegisterOpenedPosition(%s): %v", cand.InstId, regErr)
 			}
 			p.entryInstCooldown[cand.InstId] = nowMs
 
@@ -2007,8 +2048,8 @@ func (p *Pilot) StepOnce(ctx context.Context, forceAccountSync bool) (*contracts
 				Readiness: cand.Readiness,
 				Summary: fmt.Sprintf(
 					"AUTO_ENTRY_EXECUTED %s %s qty=%.6g entry=%.6g sl=%.6g lev=%dx risk=%.2f%% genome=%s children=%d (%s)",
-					cand.InstId, strings.ToUpper(cand.Side), qty, entryPx, verifiedPlan.SlPx, verifiedPlan.Leverage,
-					verifiedPlan.RiskPct*100.0, genomeId, len(algoIds), entryReason,
+					cand.InstId, strings.ToUpper(cand.Side), tracked.Contracts, tracked.EntryPx, verifiedPlan.SlPx, verifiedPlan.Leverage,
+					tracked.EntryRiskPct*100.0, genomeId, len(tracked.SlAlgoIds), entryReason,
 				),
 			})
 

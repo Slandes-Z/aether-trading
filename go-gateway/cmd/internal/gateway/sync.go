@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"sync"
 	"time"
-
-	"aether-v9/pkg/contracts"
 )
 
 // Older daemons treat "sync" as a trading tick. They must reject the new
@@ -33,24 +31,25 @@ func SyncMarket(ctx context.Context, feed publicFeed, offline bool, reload func(
 			return 0, fmt.Errorf("load market cache: %w", err)
 		}
 	} else {
-		syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		syncCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
+		var catalogErr error
+		if catFeed, ok := feed.(interface{ SyncExchangeInstruments(context.Context) error }); ok {
+			catalogErr = catFeed.SyncExchangeInstruments(syncCtx)
+		}
+		quotesErr := feed.SyncTickersAndBooks(syncCtx, nil)
 		var wg sync.WaitGroup
-		var candlesErr, quotesErr, intelErr error
-		wg.Add(3)
+		var candlesErr, intelErr error
+		wg.Add(2)
 		go func() {
 			defer wg.Done()
 			bars, candlesErr = feed.SyncIncrementalCandles(syncCtx)
 		}()
 		go func() {
 			defer wg.Done()
-			quotesErr = feed.SyncTickersAndBooks(syncCtx, contracts.ActiveSwaps24)
-		}()
-		go func() {
-			defer wg.Done()
 			intelErr = feed.SyncIntel(syncCtx)
 		}()
 		wg.Wait()
-		err := errors.Join(candlesErr, quotesErr, intelErr, syncCtx.Err())
+		err := errors.Join(catalogErr, candlesErr, quotesErr, intelErr, syncCtx.Err())
 		cancel()
 		if err != nil {
 			return bars, fmt.Errorf("market sync incomplete: %w", err)

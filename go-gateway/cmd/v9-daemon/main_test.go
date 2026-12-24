@@ -8,6 +8,7 @@ import (
 	"aether-v9/cmd/internal/gateway"
 	"aether-v9/pkg/contracts"
 	"aether-v9/pkg/kernelclient"
+	"aether-v9/pkg/ledger"
 	"aether-v9/pkg/market"
 )
 
@@ -53,5 +54,28 @@ func TestRejectStaleDaemonExecutionRequests(t *testing.T) {
 	resp := d.dispatch(context.Background(), DaemonRPCRequest{Cmd: "execute_open", Execute: true, ExecutionTarget: gateway.ExecutionTarget(&cfg)})
 	if !strings.Contains(resp.Error, "invalid open parameters") {
 		t.Fatalf("simulation did not reach parameter validation: %+v", resp)
+	}
+}
+
+func TestManualOrdersCheckReviewAndDynamicPolicyBeforeExchangeAccess(t *testing.T) {
+	root := t.TempDir()
+	cfg := &contracts.V9Config{}
+	cfg.Autonomous.ExecutionMode = "sim"
+	led := ledger.NewManager(root, cfg)
+	req := DaemonRPCRequest{Execute: true, InstId: "SYNTEST-USDT-SWAP", Side: "long", SlPx: 10}
+	d := daemonServer{cfg: cfg, led: led}
+	open := func() DaemonRPCResponse { return d.handleOpen(context.Background(), req) }
+	closeOrder := func() DaemonRPCResponse { return d.handleClose(context.Background(), req) }
+	if resp := open(); resp.Ok || !strings.Contains(resp.Error, "DYNAMIC_ENTRY_DISABLED") {
+		t.Fatalf("dynamic entry not blocked: %+v", resp)
+	}
+	req.InstId = "BTC-USDT-SWAP"
+	if err := led.MarkLostReply("close", req.InstId); err != nil {
+		t.Fatal(err)
+	}
+	for _, resp := range []DaemonRPCResponse{open(), closeOrder()} {
+		if resp.Ok || !resp.OrderReview || !strings.Contains(resp.Error, ledger.OrderStatusUnknown) {
+			t.Fatalf("unresolved order bypass: %+v", resp)
+		}
 	}
 }

@@ -6,11 +6,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"aether-v9/cmd/internal/gateway"
 	"aether-v9/pkg/contracts"
+	"aether-v9/pkg/ledger"
 )
 
 func TestDirectSyncHasNoAccountSideEffects(t *testing.T) {
@@ -68,7 +70,7 @@ func TestSafeCommandsOnDaemonWire(t *testing.T) {
 			}
 		}()
 		resp, handled := tryCallDaemonUDS(context.Background(), socket, request)
-		if !handled || resp == nil || resp.Ok != (command == "sync") {
+		if !handled || resp == nil || resp.Ok != (command == "sync") || resp.OrderReview != request.Execute {
 			t.Fatalf("unsafe fallback on %s: %v", command, resp)
 		}
 		select {
@@ -78,6 +80,32 @@ func TestSafeCommandsOnDaemonWire(t *testing.T) {
 			}
 		case <-time.After(time.Second):
 			t.Fatal("missing wire command")
+		}
+	}
+}
+
+func TestManualOrdersCheckReviewAndDynamicPolicyBeforeExchangeAccess(t *testing.T) {
+	root := t.TempDir()
+	cfg := &contracts.V9Config{}
+	cfg.Autonomous.ExecutionMode = "sim"
+	led := ledger.NewManager(root, cfg)
+	req := DaemonRPCRequest{Execute: true, InstId: "SYNTEST-USDT-SWAP", Side: "long", SlPx: 10}
+	open := func() DaemonRPCResponse {
+		return directOpen(context.Background(), root, cfg, contracts.LiveMarketFile{}, nil, nil, led, req)
+	}
+	closeOrder := func() DaemonRPCResponse {
+		return directClose(context.Background(), root, cfg, contracts.LiveMarketFile{}, nil, nil, led, req)
+	}
+	if resp := open(); resp.Ok || !strings.Contains(resp.Error, "DYNAMIC_ENTRY_DISABLED") {
+		t.Fatalf("dynamic entry not blocked: %+v", resp)
+	}
+	req.InstId = "BTC-USDT-SWAP"
+	if err := led.MarkLostReply("close", req.InstId); err != nil {
+		t.Fatal(err)
+	}
+	for _, resp := range []DaemonRPCResponse{open(), closeOrder()} {
+		if resp.Ok || !resp.OrderReview || !strings.Contains(resp.Error, ledger.OrderStatusUnknown) {
+			t.Fatalf("unresolved order bypass: %+v", resp)
 		}
 	}
 }

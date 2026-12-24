@@ -2,13 +2,13 @@
 //! Portfolio Slot/Margin/Beta/MaxDD-Headroom Accounting, and Graded Drawdown Circuit Breakers.
 
 use crate::types::{
-    find_instrument, AccountState, AssetGroup, InstrumentSpec, LiveQuote, OpenPosition, Side,
-    SizingPlan, ACTIVE_SWAPS, DD_PRE_BRAKE_PCT, DD_TIER1_PCT, DD_TIER2_APLUS_ONLY_PCT,
+    find_instrument, is_entry_eligible, AccountState, AssetGroup, InstrumentSpec, LiveQuote,
+    OpenPosition, Side, SizingPlan, DD_PRE_BRAKE_PCT, DD_TIER1_PCT, DD_TIER2_APLUS_ONLY_PCT,
     DD_TIER3_CLOSE_ONLY_PCT, DEFAULT_MMR_PROXY, MAX_CRYPTO_BETA_SAME_SIDE_PCT, MAX_CRYPTO_SLOTS,
     MAX_DRAWDOWN_HALT_PCT, MAX_METALS_SLOTS, MAX_NEW_ORDER_SLIPPAGE_BPS, MAX_NEW_ORDER_SPREAD_BPS,
     MAX_SINGLE_MARGIN_LOSS_PCT, MAX_STANDARD_LEVERAGE, MAX_TOTAL_MARGIN_PCT,
     MAX_TOTAL_OPEN_RISK_PCT, MAX_TOTAL_SLOTS, MAX_US_EQUITY_SLOTS, MIN_LIQ_SAFETY_RATIO,
-    PERP_APLUS_CAP_PCT, PERP_DEFAULT_RISK_PCT, PERP_ROUTINE_CAP_PCT,
+    NUM_ACTIVE_SWAPS, PERP_APLUS_CAP_PCT, PERP_DEFAULT_RISK_PCT, PERP_ROUTINE_CAP_PCT,
 };
 
 /// OKX Lv1 SWAP taker fee per side (`0.05%` per side, `0.10%` round-trip).
@@ -267,8 +267,8 @@ pub fn compute_portfolio_risk(
     let mut positions_margin_usd = 0.0_f64;
     let mut crypto_beta_long_usd = 0.0_f64;
     let mut crypto_beta_short_usd = 0.0_f64;
-    let mut seen_known = [false; 24];
-    let mut seen_unknown: Vec<&str> = Vec::new();
+    let mut seen_known = [false; NUM_ACTIVE_SWAPS];
+    let mut seen_dynamic: Vec<&str> = Vec::new();
 
     for pos in positions {
         if !pos.contracts.is_finite() {
@@ -282,8 +282,20 @@ pub fn compute_portfolio_risk(
         let trimmed = pos.inst_id.trim();
         let spec_opt = find_instrument(trimmed);
         if let Some(spec) = spec_opt {
-            if !seen_known[spec.idx] {
-                seen_known[spec.idx] = true;
+            let is_new_slot = if spec.idx < NUM_ACTIVE_SWAPS {
+                if !seen_known[spec.idx] {
+                    seen_known[spec.idx] = true;
+                    true
+                } else {
+                    false
+                }
+            } else if !seen_dynamic.contains(&spec.inst_id) {
+                seen_dynamic.push(spec.inst_id);
+                true
+            } else {
+                false
+            };
+            if is_new_slot {
                 total_slots += 1;
                 match spec.group {
                     AssetGroup::Crypto => crypto_slots += 1,
@@ -291,8 +303,8 @@ pub fn compute_portfolio_risk(
                     AssetGroup::Metals => metals_slots += 1,
                 }
             }
-        } else if !trimmed.is_empty() && !seen_unknown.contains(&trimmed) {
-            seen_unknown.push(trimmed);
+        } else if !trimmed.is_empty() && !seen_dynamic.contains(&trimmed) {
+            seen_dynamic.push(trimmed);
             total_slots += 1;
         }
 
@@ -450,8 +462,20 @@ pub fn compute_portfolio_risk(
             continue;
         }
         if let Some(spec) = find_instrument(trimmed) {
-            if !seen_known[spec.idx] {
-                seen_known[spec.idx] = true;
+            let is_new_slot = if spec.idx < NUM_ACTIVE_SWAPS {
+                if !seen_known[spec.idx] {
+                    seen_known[spec.idx] = true;
+                    true
+                } else {
+                    false
+                }
+            } else if !seen_dynamic.contains(&spec.inst_id) {
+                seen_dynamic.push(spec.inst_id);
+                true
+            } else {
+                false
+            };
+            if is_new_slot {
                 total_slots += 1;
                 match spec.group {
                     AssetGroup::Crypto => crypto_slots += 1,
@@ -459,8 +483,8 @@ pub fn compute_portfolio_risk(
                     AssetGroup::Metals => metals_slots += 1,
                 }
             }
-        } else if !seen_unknown.contains(&trimmed) {
-            seen_unknown.push(trimmed);
+        } else if !seen_dynamic.contains(&trimmed) {
+            seen_dynamic.push(trimmed);
             total_slots += 1;
         }
     }
@@ -743,8 +767,8 @@ pub fn solve_entry_sizing(
         );
     }
 
-    // 3. Universe Whitelist & Contract Spec Floor (Immutable Floor 4)
-    let whitelisted = ACTIVE_SWAPS.iter().any(|s| s.inst_id == spec.inst_id);
+    // 3. Universe Whitelist & Contract Spec Floor (Immutable Floor 4: Core 24 + freshly admitted dynamic linear USDT-SWAPs)
+    let whitelisted = is_entry_eligible(spec);
     if !whitelisted
         || !spec.ct_val.is_finite()
         || spec.ct_val <= 0.0
@@ -758,7 +782,7 @@ pub fn solve_entry_sizing(
         return blocked_plan(
             "NOT_WHITELISTED",
             format!(
-                "Instrument '{}' is outside the 24 whitelisted GLOBAL_1X_SWAPS or has invalid contract specs.",
+                "Instrument '{}' is outside the core and current dynamic entry pool or has invalid contract specs.",
                 spec.inst_id
             ),
             0.0,

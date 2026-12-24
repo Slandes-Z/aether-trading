@@ -58,6 +58,15 @@ func getInstSpec(instId string) instSpec {
 	if s, ok := instrumentSpecs[instId]; ok {
 		return s
 	}
+	if dyn, ok := contracts.LookupDynamicInstrument(instId); ok {
+		return instSpec{
+			CtVal:        dyn.CtVal,
+			LotSz:        dyn.LotSz,
+			MinSz:        dyn.MinSz,
+			TickSz:       dyn.TickSz,
+			IsCryptoBeta: dyn.IsCryptoBeta,
+		}
+	}
 	return instSpec{CtVal: 1.0, LotSz: 0.01, MinSz: 0.01, TickSz: 0.01}
 }
 
@@ -110,7 +119,7 @@ type OrderIntentRecord struct {
 	IntentClass     string   `json:"intentClass"` // "RISK_INCREASING" | "RISK_REDUCING"
 	Action          string   `json:"action"`      // "OPEN_PERP" | "CLOSE_PERP" | "MOVE_SL"
 	ReduceOnly      bool     `json:"reduceOnly"`
-	Status          string   `json:"status"` // "SUBMITTED" | "FILLED" | "CLOSED" | "FAILED"
+	Status          string   `json:"status"` // SUBMITTED, FILLED, PARTIALLY_FILLED_CANCELED, CLOSED, FAILED, ORDER_STATUS_UNKNOWN
 	TargetContracts float64  `json:"targetContracts"`
 	FilledContracts float64  `json:"filledContracts"`
 	FilledVwap      float64  `json:"filledVwap,omitempty"`
@@ -512,6 +521,10 @@ func (m *Manager) upsertOrderIntentLocked(rec OrderIntentRecord, nowMs int64, no
 		return err
 	}
 	if prev, ok := intents[rec.ClOrdId].(map[string]any); ok {
+		// Closing a partially filled position must not erase its original order size.
+		if rec.Status == "CLOSED" && asFloat(prev["targetContracts"]) > rec.TargetContracts {
+			asMap["targetContracts"] = prev["targetContracts"]
+		}
 		for k, v := range prev {
 			if _, exists := asMap[k]; !exists {
 				asMap[k] = v
@@ -661,7 +674,7 @@ func (m *Manager) LoadAccountState() contracts.AccountState {
 	return acct
 }
 
-// RefreshSentinelFlags performs a fast (<5us) filesystem check for KILL_SWITCH and PAUSE_ENTRIES.
+// RefreshSentinelFlags includes persistent order-review markers in the entry pause.
 func (m *Manager) RefreshSentinelFlags(acct *contracts.AccountState) {
 	if acct == nil {
 		return
@@ -670,7 +683,7 @@ func (m *Manager) RefreshSentinelFlags(acct *contracts.AccountState) {
 	v9StateDir := m.stateDir()
 	acct.KillSwitch = fileExistsNonDir(filepath.Join(legacyDir, "KILL_SWITCH")) ||
 		fileExistsNonDir(filepath.Join(v9StateDir, "KILL_SWITCH"))
-	if fileExistsNonDir(filepath.Join(legacyDir, "PAUSE_ENTRIES")) ||
+	if m.OrderReviewRequired() || fileExistsNonDir(filepath.Join(legacyDir, "PAUSE_ENTRIES")) ||
 		fileExistsNonDir(filepath.Join(v9StateDir, "PAUSE_ENTRIES")) {
 		acct.PauseEntries = true
 	}
@@ -866,7 +879,7 @@ func (m *Manager) computeNavAndSentinelLocked(
 	v9StateDir := m.stateDir()
 	killSwitch := fileExistsNonDir(filepath.Join(legacyDir, "KILL_SWITCH")) ||
 		fileExistsNonDir(filepath.Join(v9StateDir, "KILL_SWITCH"))
-	pauseEntries := fileExistsNonDir(filepath.Join(legacyDir, "PAUSE_ENTRIES")) ||
+	pauseEntries := m.OrderReviewRequired() || fileExistsNonDir(filepath.Join(legacyDir, "PAUSE_ENTRIES")) ||
 		fileExistsNonDir(filepath.Join(v9StateDir, "PAUSE_ENTRIES")) ||
 		(hasNl && nl.DrawdownControl.HaltActive) ||
 		meta.Dd20FlattenPaused ||
@@ -1298,7 +1311,8 @@ func (m *Manager) Reconcile(
 		entryPx := asFloat(rp["avgPx"])
 		markPx := asFloat(rp["markPx"])
 		if q, ok := quotes[instId]; ok {
-			if q.MarkPx > 0 {
+			quoteFresh := q.TsMs > 0 && (nowMs-q.TsMs) <= 15_000
+			if q.MarkPx > 0 && (markPx <= 0 || quoteFresh) {
 				markPx = q.MarkPx
 			} else if markPx <= 0 && q.LastPx > 0 {
 				markPx = q.LastPx
@@ -2324,6 +2338,11 @@ func (m *Manager) writeLegacySnapshotsLocked(
 // RegisterOpenedPosition persists a newly opened position with immutable InitialRiskDistPx (P14 Fix),
 // updates state/order_intents.json, and writes a complete factual Section 3.4 entry record to journal/trades.md.
 func (m *Manager) RegisterOpenedPosition(pos contracts.TrackedPosition, clOrdId string, ordId string) error {
+	return m.RegisterEntryFill(pos, clOrdId, ordId, pos.Contracts, false)
+}
+
+// RegisterEntryFill preserves the requested size when the remainder was canceled.
+func (m *Manager) RegisterEntryFill(pos contracts.TrackedPosition, clOrdId, ordId string, targetContracts float64, partial bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -2431,7 +2450,9 @@ func (m *Manager) RegisterOpenedPosition(pos contracts.TrackedPosition, clOrdId 
 	if clOrdId != "" {
 		meta.EntryClOrdByInst[pos.InstId] = clOrdId
 	}
-	_ = m.saveMetaLocked(meta)
+	if err := m.saveMetaLocked(meta); err != nil {
+		return err
+	}
 
 	thesesDoc := m.loadActiveThesesDocLocked()
 	_ = m.syncActiveThesesLocked(thesesDoc, positions, 0, nowMs, nowIso)
@@ -2445,7 +2466,11 @@ func (m *Manager) RegisterOpenedPosition(pos contracts.TrackedPosition, clOrdId 
 	if pos.Side == "short" {
 		okxOpenSide = "sell"
 	}
-	_ = m.upsertOrderIntentLocked(OrderIntentRecord{
+	status := "FILLED"
+	if partial {
+		status = "PARTIALLY_FILLED_CANCELED"
+	}
+	if err := m.upsertOrderIntentLocked(OrderIntentRecord{
 		ClOrdId:         effClOrdId,
 		InstId:          pos.InstId,
 		Sleeve:          "PERP",
@@ -2455,8 +2480,8 @@ func (m *Manager) RegisterOpenedPosition(pos contracts.TrackedPosition, clOrdId 
 		IntentClass:     "RISK_INCREASING",
 		Action:          "OPEN_PERP",
 		ReduceOnly:      false,
-		Status:          "FILLED",
-		TargetContracts: pos.Contracts,
+		Status:          status,
+		TargetContracts: targetContracts,
 		FilledContracts: pos.Contracts,
 		FilledVwap:      pos.EntryPx,
 		LimitTick:       pos.EntryPx,
@@ -2476,7 +2501,9 @@ func (m *Manager) RegisterOpenedPosition(pos contracts.TrackedPosition, clOrdId 
 		CreatedAtMs:     pos.OpenedAtMs,
 		UpdatedAtMs:     nowMs,
 		ReconciledAtMs:  nowMs,
-	}, nowMs, nowIso)
+	}, nowMs, nowIso); err != nil {
+		return err
+	}
 
 	tpStr := "none"
 	if pos.CurrentTpPx != nil && *pos.CurrentTpPx > 0 {
@@ -2498,8 +2525,7 @@ func (m *Manager) RegisterOpenedPosition(pos contracts.TrackedPosition, clOrdId 
 		pos.EntryRiskPct*100.0, initRiskUsd, pos.Leverage, pos.MarginUsd, pos.InitialRiskDistPx, pos.StopDistPct*100.0,
 		pos.Contracts, pos.EntryPx, pos.CurrentSlPx, tpStr, pos.Profile, ordId, effClOrdId, algoListNote,
 	)
-	_ = appendTextFile(m.journalPath(), line)
-	return nil
+	return appendTextFile(m.journalPath(), line)
 }
 
 func isValidProfile(p string) bool {

@@ -236,7 +236,7 @@ fn fallback_atr_from_series(series: &BarSeries, now_ms: i64, period: usize) -> f
 
 fn resolve_atr_1h(
     inst_idx: Option<usize>,
-    alphas: &[AlphaOutput; 24],
+    alphas: &[AlphaOutput],
     store: &MarketStore,
     now_ms: i64,
     r_unit: f64,
@@ -553,7 +553,7 @@ pub fn evaluate_exits_with_account(
     now_ms: i64,
     account: &AccountState,
     positions: &[OpenPosition],
-    alphas: &[AlphaOutput; 24],
+    alphas: &[AlphaOutput],
     store: &MarketStore,
     regime: &RegimeSummary,
     genome: &Genome,
@@ -574,7 +574,7 @@ pub fn evaluate_exits_with_account(
 pub fn evaluate_exits(
     now_ms: i64,
     positions: &[OpenPosition],
-    alphas: &[AlphaOutput; 24],
+    alphas: &[AlphaOutput],
     store: &MarketStore,
     regime: &RegimeSummary,
     genome: &Genome,

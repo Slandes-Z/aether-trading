@@ -8,22 +8,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::alphas::compute_all_alphas;
+use crate::alphas::{compute_all_alphas, compute_dynamic_alphas};
 use crate::exits::evaluate_exits_with_account;
 use crate::json::{parse_json, write_escaped_str, JsonVal};
 use crate::regime::{
-    detect_regime_and_session, rank_entry_candidates_at, update_bandit_and_cusum,
+    detect_regime_and_session, rank_entry_candidates_with_dynamic, update_bandit_and_cusum,
 };
 use crate::risk::{
     compute_portfolio_risk, solve_entry_sizing, validate_risk_reducing_action,
 };
 use crate::sha256::verify_immutable_floors;
-use crate::storage::{load_market_store_tail, MarketStore};
+use crate::storage::{append_dynamic_bars_to_store, load_market_store_tail, MarketStore};
 use crate::types::{
-    find_instrument, AccountState, AssetFlowIntel, BanditCusumState, BarSeries, ClusterId,
-    EntryCandidate, ExitAction, ExitProfile, Genome, IntelSnapshot, LiveQuote, OpenPosition, Side,
-    SizingPlan, ACTIVE_SWAPS, ALPHA_NAMES, MAX_STANDARD_LEVERAGE, NUM_ACTIVE_SWAPS, NUM_ALPHAS,
-    PERP_DEFAULT_RISK_PCT,
+    active_dynamic_instruments, all_dynamic_instruments, find_instrument,
+    register_dynamic_instrument, replace_active_dynamic_ids, AccountState, AssetFlowIntel,
+    AssetGroup, BanditCusumState, BarSeries, ClusterId, EntryCandidate, ExitAction, ExitProfile,
+    Genome, IntelSnapshot, LiveQuote, OpenPosition, Side, SizingPlan, ACTIVE_SWAPS, ALPHA_NAMES,
+    MAX_STANDARD_LEVERAGE, NUM_ACTIVE_SWAPS, NUM_ALPHAS, PERP_DEFAULT_RISK_PCT,
 };
 use crate::wfo::{
     append_param_history_jsonl, load_or_default_shadow_state, parse_genome_v10_val,
@@ -41,6 +42,7 @@ pub struct RpcConfig {
     pub shadow_state_path: PathBuf,
     pub param_history_path: PathBuf,
     pub last_scan_path: PathBuf,
+    pub dynamic_instruments_path: PathBuf,
     pub floors_path: PathBuf,
     pub governance_path: Option<PathBuf>,
 }
@@ -60,6 +62,7 @@ impl RpcConfig {
             shadow_state_path: state_dir.join("shadow_state.json"),
             param_history_path: state_dir.join("param_history.jsonl"),
             last_scan_path: state_dir.join("last_scan.json"),
+            dynamic_instruments_path: state_dir.join("dynamic_instruments.json"),
             floors_path,
             governance_path,
         }
@@ -101,6 +104,7 @@ pub struct KernelScanRequest {
     pub account: AccountState,
     pub positions: Vec<OpenPosition>,
     pub quotes: [Option<LiveQuote>; NUM_ACTIVE_SWAPS],
+    pub dynamic_quotes: Vec<(String, LiveQuote)>,
     pub intel: IntelSnapshot,
     pub order: Option<OrderCheckPayload>,
     pub outcome: Option<OutcomePayload>,
@@ -192,34 +196,104 @@ pub fn empty_market_store() -> MarketStore {
     }
 }
 
-/// Loads full multi-timeframe binary bar store across all 24 active swaps (`0, 0, 0` = full history,
-/// ~10.26 MB total in `< 4.5 ms`) so both live runtime and 180-day causal `cutoff_ts_ms` replays
-/// slice causally in memory with zero tail-starvation and zero EOF lookahead.
+const DYNAMIC_POOL_TTL_MS: i64 = 90_000;
+const DYNAMIC_CATALOG_TTL_MS: i64 = 35 * 60_000;
+const MAX_DYNAMIC_ENTRIES: usize = 20;
+
+fn register_snapshot_spec(item: &JsonVal) -> Option<&'static crate::types::InstrumentSpec> {
+    let group = AssetGroup::from_str(item.get_str("group")?)?;
+    let cluster = ClusterId::from_str(item.get_str("cluster")?)?;
+    let is_crypto_beta = item.get("isCryptoBeta")?.as_bool()?;
+    let max_lever = item.get("maxLever")?.as_f64()?;
+    if !max_lever.is_finite() || max_lever.fract() != 0.0 || !(1.0..=u32::MAX as f64).contains(&max_lever) {
+        return None;
+    }
+    register_dynamic_instrument(
+        item.get_str("instId")?,
+        item.get_str("base").unwrap_or(""),
+        group,
+        cluster,
+        is_crypto_beta,
+        item.get("ctVal")?.as_f64()?,
+        item.get("lotSz")?.as_f64()?,
+        item.get("minSz")?.as_f64()?,
+        item.get("tickSz")?.as_f64()?,
+        max_lever as u32,
+    )
+}
+
+/// A missing or bad snapshot revokes entry eligibility without erasing held contract specs.
+pub fn load_dynamic_instruments_from_path(path: &Path) -> usize {
+    static LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _loading = LOAD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    replace_active_dynamic_ids(Vec::new(), 0);
+    let Ok(raw) = fs::read_to_string(path) else { return 0 };
+    let Ok(val) = parse_json(&raw) else { return 0 };
+    let Some(items) = val.get("instruments").and_then(JsonVal::as_arr) else { return 0 };
+    let now = now_epoch_ms();
+    let pool = val.get_i64("updatedAtMs", 0);
+    let catalog = val.get_i64("catalogUpdatedAtMs", 0);
+    let fresh = catalog > 0 && catalog <= pool && pool <= now
+        && now - pool <= DYNAMIC_POOL_TTL_MS && now - catalog <= DYNAMIC_CATALOG_TTL_MS;
+    let mut active = Vec::new();
+    let mut registered = 0;
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let Some(spec) = register_snapshot_spec(item) else { continue };
+        if spec.idx < NUM_ACTIVE_SWAPS {
+            continue;
+        }
+        if !seen.insert(spec.inst_id) {
+            // Ambiguous snapshots have no authority to add risk.
+            return 0;
+        }
+        registered += 1;
+        let vol = item.get_f64("vol24hUsd", 0.0);
+        let spread = item.get_f64("spreadBps", 0.0);
+        if fresh && item.get("active") == Some(&JsonVal::Bool(true))
+            && vol.is_finite() && vol >= 750_000.0
+            && spread > 0.0 && spread <= crate::types::MAX_NEW_ORDER_SPREAD_BPS
+        {
+            active.push(spec.inst_id);
+        }
+    }
+    if !active.is_empty() && active.len() <= MAX_DYNAMIC_ENTRIES {
+        let until = (pool + DYNAMIC_POOL_TTL_MS).min(catalog + DYNAMIC_CATALOG_TTL_MS);
+        replace_active_dynamic_ids(active, until);
+    }
+    registered
+}
+
 pub fn load_store_or_empty(bars_dir: &Path) -> MarketStore {
-    match load_market_store_tail(bars_dir, 0, 0, 0) {
-        Ok(mut store) => {
-            while store.bars_15m.len() < NUM_ACTIVE_SWAPS {
-                store.bars_15m.push(BarSeries {
+    let mut store = match load_market_store_tail(bars_dir, 0, 0, 0) {
+        Ok(mut s) => {
+            while s.bars_15m.len() < NUM_ACTIVE_SWAPS {
+                s.bars_15m.push(BarSeries {
                     period_ms: 900_000,
                     ..BarSeries::default()
                 });
             }
-            while store.bars_1h.len() < NUM_ACTIVE_SWAPS {
-                store.bars_1h.push(BarSeries {
+            while s.bars_1h.len() < NUM_ACTIVE_SWAPS {
+                s.bars_1h.push(BarSeries {
                     period_ms: 3_600_000,
                     ..BarSeries::default()
                 });
             }
-            while store.bars_4h.len() < NUM_ACTIVE_SWAPS {
-                store.bars_4h.push(BarSeries {
+            while s.bars_4h.len() < NUM_ACTIVE_SWAPS {
+                s.bars_4h.push(BarSeries {
                     period_ms: 14_400_000,
                     ..BarSeries::default()
                 });
             }
-            store
+            s
         }
         Err(_) => empty_market_store(),
+    };
+    let dyn_specs = all_dynamic_instruments();
+    if !dyn_specs.is_empty() {
+        append_dynamic_bars_to_store(&mut store, bars_dir, &dyn_specs);
     }
+    store
 }
 
 pub fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
@@ -422,9 +496,10 @@ pub fn parse_scan_request_val(val: &JsonVal) -> Result<KernelScanRequest, String
         .filter(|&x| x > 0.0)
         .unwrap_or(PERP_DEFAULT_RISK_PCT);
 
+    // Only the gateway snapshot can admit symbols. An RPC payload cannot promote its own order.
     let account = parse_account_state(val.get("account"));
     let positions = parse_positions(val.get("positions"), now_ms);
-    let quotes = parse_quotes(val.get("quotes"), now_ms);
+    let (quotes, dynamic_quotes) = parse_quotes_with_dynamic(val.get("quotes"), now_ms);
     let intel = parse_intel(val.get("intel"));
 
     let order_val = val.get("order").or_else(|| {
@@ -476,6 +551,7 @@ pub fn parse_scan_request_val(val: &JsonVal) -> Result<KernelScanRequest, String
         account,
         positions,
         quotes,
+        dynamic_quotes,
         intel,
         order,
         outcome,
@@ -709,20 +785,40 @@ pub fn parse_quotes(
     quotes_opt: Option<&JsonVal>,
     now_ms: i64,
 ) -> [Option<LiveQuote>; NUM_ACTIVE_SWAPS] {
+    parse_quotes_with_dynamic(quotes_opt, now_ms).0
+}
+
+pub fn parse_quotes_with_dynamic(
+    quotes_opt: Option<&JsonVal>,
+    now_ms: i64,
+) -> (
+    [Option<LiveQuote>; NUM_ACTIVE_SWAPS],
+    Vec<(String, LiveQuote)>,
+) {
     let mut out: [Option<LiveQuote>; NUM_ACTIVE_SWAPS] = std::array::from_fn(|_| None);
+    let mut dyn_out: Vec<(String, LiveQuote)> = Vec::new();
     let Some(qv) = quotes_opt else {
-        return out;
+        return (out, dyn_out);
+    };
+    let mut insert_quote = |spec: &'static crate::types::InstrumentSpec, lq: LiveQuote| {
+        if spec.idx < NUM_ACTIVE_SWAPS {
+            out[spec.idx] = Some(lq);
+        } else if let Some(pos) = dyn_out.iter().position(|(id, _)| id == spec.inst_id) {
+            dyn_out[pos].1 = lq;
+        } else {
+            dyn_out.push((spec.inst_id.to_string(), lq));
+        }
     };
     if let Some(map) = qv.as_obj() {
         for (k, v) in map {
             if let Some(spec) = find_instrument(k) {
                 if let Some(lq) = parse_single_quote(spec.inst_id, spec.ct_val, v, now_ms) {
-                    out[spec.idx] = Some(lq);
+                    insert_quote(spec, lq);
                 }
             } else if let Some(inst_str) = v.get_str("instId") {
                 if let Some(spec) = find_instrument(inst_str) {
                     if let Some(lq) = parse_single_quote(spec.inst_id, spec.ct_val, v, now_ms) {
-                        out[spec.idx] = Some(lq);
+                        insert_quote(spec, lq);
                     }
                 }
             }
@@ -732,13 +828,13 @@ pub fn parse_quotes(
             if let Some(inst_str) = v.get_str("instId") {
                 if let Some(spec) = find_instrument(inst_str) {
                     if let Some(lq) = parse_single_quote(spec.inst_id, spec.ct_val, v, now_ms) {
-                        out[spec.idx] = Some(lq);
+                        insert_quote(spec, lq);
                     }
                 }
             }
         }
     }
-    out
+    (out, dyn_out)
 }
 
 fn parse_single_quote(
@@ -1085,6 +1181,89 @@ pub fn fill_missing_quotes_from_store_causal(
             funding_rate: funding,
             ts_ms,
         });
+    }
+}
+
+pub fn fill_missing_dynamic_quotes_from_store_causal(
+    dyn_quotes: &mut Vec<(String, LiveQuote)>,
+    store: &MarketStore,
+    now_ms: i64,
+    cutoff_ts_ms: Option<i64>,
+) {
+    if let Some(cutoff) = cutoff_ts_ms {
+        dyn_quotes.retain(|(_, q)| q.ts_ms <= cutoff);
+    }
+    for spec in all_dynamic_instruments() {
+        if dyn_quotes.iter().any(|(id, _)| id == spec.inst_id) {
+            continue;
+        }
+        let candidates: [(Option<&BarSeries>, i64); 3] = [
+            (store.bars_15m.get(spec.idx), 900_000),
+            (store.bars_1h.get(spec.idx), 3_600_000),
+            (store.bars_4h.get(spec.idx), 14_400_000),
+        ];
+        let mut best_choice: Option<(&BarSeries, i64, usize, i64)> = None;
+        for (s_opt, def_period) in candidates {
+            let Some(s) = s_opt else { continue };
+            let max_len = s.ts_ms.len().min(s.close.len());
+            if max_len == 0 {
+                continue;
+            }
+            let period = if s.period_ms > 0 { s.period_ms } else { def_period };
+            let end = match cutoff_ts_ms {
+                Some(cutoff) => {
+                    s.ts_ms[..max_len].partition_point(|&t| t.saturating_add(period) <= cutoff)
+                }
+                None => max_len,
+            };
+            if end == 0 {
+                continue;
+            }
+            let last_i = end - 1;
+            let px = s.close[last_i];
+            if !px.is_finite() || px <= 0.0 {
+                continue;
+            }
+            let close_ts = s.ts_ms[last_i].saturating_add(period);
+            let is_fresher = match best_choice {
+                None => true,
+                Some((_, _, _, best_ts)) => close_ts > best_ts,
+            };
+            if is_fresher {
+                best_choice = Some((s, period, last_i, close_ts));
+            }
+        }
+        let Some((series, period_ms, last_i, close_ts)) = best_choice else {
+            continue;
+        };
+        let px = series.close[last_i];
+        let bars_per_24h = (86_400_000 / period_ms.max(1)).max(1) as usize;
+        let idx_24h = last_i.saturating_sub(bars_per_24h);
+        let open_24h = series
+            .close
+            .get(idx_24h)
+            .copied()
+            .filter(|&x| x.is_finite() && x > 0.0)
+            .unwrap_or(px);
+        let ts_ms = if close_ts > 0 { close_ts } else { now_ms };
+        let half_spread = (px * 0.0001).max(spec.tick_sz * 0.5);
+        dyn_quotes.push((
+            spec.inst_id.to_string(),
+            LiveQuote {
+                inst_id: spec.inst_id.to_string(),
+                bid1: (px - half_spread).max(spec.tick_sz),
+                ask1: px + half_spread,
+                bid_sz1: 100.0,
+                ask_sz1: 100.0,
+                depth5_bid_usd: 50_000.0,
+                depth5_ask_usd: 50_000.0,
+                mark_px: px,
+                last_px: px,
+                open_24h,
+                funding_rate: 0.0,
+                ts_ms,
+            },
+        ));
     }
 }
 
@@ -1515,15 +1694,18 @@ pub struct KernelState {
 pub struct KernelEngine {
     pub cfg: RpcConfig,
     pub state: RwLock<KernelState>,
+    dyn_mtime_ns: std::sync::atomic::AtomicU64,
 }
 
 impl KernelEngine {
     pub fn new(cfg: RpcConfig) -> Self {
+        let _ = load_dynamic_instruments_from_path(&cfg.dynamic_instruments_path);
         let store = Arc::new(load_store_or_empty(&cfg.bars_dir));
         Self::with_store(cfg, store)
     }
 
     pub fn new_light(cfg: RpcConfig) -> Self {
+        let _ = load_dynamic_instruments_from_path(&cfg.dynamic_instruments_path);
         let store = Arc::new(empty_market_store());
         Self::with_store(cfg, store)
     }
@@ -1545,6 +1727,29 @@ impl KernelEngine {
                 bandit,
                 shadow,
             }),
+            dyn_mtime_ns: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn refresh_dynamic_registry_if_modified(&self) {
+        let Ok(meta) = fs::metadata(&self.cfg.dynamic_instruments_path) else {
+            self.dyn_mtime_ns.store(0, std::sync::atomic::Ordering::Relaxed);
+            replace_active_dynamic_ids(Vec::new(), 0);
+            return;
+        };
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        if mtime_ns > 0 {
+            let prev = self.dyn_mtime_ns.load(std::sync::atomic::Ordering::Relaxed);
+            if mtime_ns != prev {
+                let _ = load_dynamic_instruments_from_path(&self.cfg.dynamic_instruments_path);
+                self.dyn_mtime_ns
+                    .store(mtime_ns, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -1583,6 +1788,7 @@ impl KernelEngine {
 
     pub fn handle_json_line(&self, line: &str) -> String {
         let t0 = Instant::now();
+        self.refresh_dynamic_registry_if_modified();
         let req = match parse_scan_request(line) {
             Ok(r) => r,
             Err(e) => {
@@ -1643,6 +1849,7 @@ impl KernelEngine {
                 }
             }
             "reload" => {
+                let _ = load_dynamic_instruments_from_path(&self.cfg.dynamic_instruments_path);
                 let new_store = Arc::new(load_store_or_empty(&self.cfg.bars_dir));
                 let new_genome = load_or_default_genome(&self.cfg.active_genome_path);
                 let mut new_bandit = load_or_default_bandit(&self.cfg.bandit_state_path);
@@ -1746,12 +1953,24 @@ impl KernelEngine {
                 }
             }
             "check_order" => {
+                if let Some(ref ord) = req.order {
+                    if find_instrument(&ord.inst_id).is_none() {
+                        let _ =
+                            load_dynamic_instruments_from_path(&self.cfg.dynamic_instruments_path);
+                    }
+                }
                 let guard = match self.state.read() {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
                 fill_missing_quotes_from_store_causal(
                     &mut req.quotes,
+                    &guard.store,
+                    req.now_ms,
+                    req.cutoff_ts_ms,
+                );
+                fill_missing_dynamic_quotes_from_store_causal(
+                    &mut req.dynamic_quotes,
                     &guard.store,
                     req.now_ms,
                     req.cutoff_ts_ms,
@@ -1804,10 +2023,24 @@ impl KernelEngine {
                     eff_ts_ms,
                     req.cutoff_ts_ms,
                 );
+                fill_missing_dynamic_quotes_from_store_causal(
+                    &mut req.dynamic_quotes,
+                    &guard.store,
+                    eff_ts_ms,
+                    req.cutoff_ts_ms,
+                );
                 for pos in &mut req.positions {
                     if pos.mark_px <= 0.0 {
                         if let Some(spec) = find_instrument(&pos.inst_id) {
-                            if let Some(ref q) = req.quotes[spec.idx] {
+                            if spec.idx < NUM_ACTIVE_SWAPS {
+                                if let Some(ref q) = req.quotes[spec.idx] {
+                                    if q.mark_px > 0.0 {
+                                        pos.mark_px = q.mark_px;
+                                    }
+                                }
+                            } else if let Some((_, q)) =
+                                req.dynamic_quotes.iter().find(|(id, _)| id == spec.inst_id)
+                            {
                                 if q.mark_px > 0.0 {
                                     pos.mark_px = q.mark_px;
                                 }
@@ -1824,6 +2057,63 @@ impl KernelEngine {
                     &guard.genome,
                     req.cutoff_ts_ms,
                 );
+                // Exclude dynamic universe during historical `cutoff_ts_ms` replays unless explicitly loaded,
+                // preserving 100% deterministic parity for 180-day Core-24 WFO & acceptance backtests.
+                let all_dyn_specs = if req.cutoff_ts_ms.is_none() {
+                    all_dynamic_instruments()
+                } else {
+                    all_dynamic_instruments()
+                        .into_iter()
+                        .filter(|sp| {
+                            guard
+                                .store
+                                .bars_1h
+                                .get(sp.idx)
+                                .map(|b| !b.is_empty())
+                                .unwrap_or(false)
+                                || guard
+                                    .store
+                                    .bars_4h
+                                    .get(sp.idx)
+                                    .map(|b| !b.is_empty())
+                                    .unwrap_or(false)
+                        })
+                        .collect()
+                };
+                let all_dyn_alphas = compute_dynamic_alphas(
+                    &guard.store,
+                    &alphas,
+                    &all_dyn_specs,
+                    &req.dynamic_quotes,
+                    &req.intel,
+                    &guard.genome,
+                    req.cutoff_ts_ms,
+                );
+
+                // Exits look up the permanent registry slot, even after a symbol leaves
+                // the hot pool. Filtering out missing history must never shift later slots.
+                let mut combined_alphas = alphas.to_vec();
+                if let Some(last) = all_dyn_specs.iter().map(|spec| spec.idx).max() {
+                    combined_alphas.resize_with(last + 1, crate::types::AlphaOutput::default);
+                }
+                for (spec, alpha) in all_dyn_specs.iter().zip(&all_dyn_alphas) {
+                    combined_alphas[spec.idx] = alpha.clone();
+                }
+
+                let active_dyn_set = active_dynamic_instruments();
+                let mut rank_dyn_specs: Vec<&'static crate::types::InstrumentSpec> = Vec::new();
+                let mut rank_dyn_alphas: Vec<crate::types::AlphaOutput> = Vec::new();
+                for (k, &sp) in all_dyn_specs.iter().enumerate() {
+                    let is_active = active_dyn_set.iter().any(|a| a.inst_id == sp.inst_id)
+                        || req.positions.iter().any(|p| p.inst_id == sp.inst_id);
+                    if is_active {
+                        if let Some(da) = all_dyn_alphas.get(k) {
+                            rank_dyn_specs.push(sp);
+                            rank_dyn_alphas.push(da.clone());
+                        }
+                    }
+                }
+
                 let regime = detect_regime_and_session(
                     eff_ts_ms,
                     req.allow_extended_hours_us,
@@ -1834,14 +2124,17 @@ impl KernelEngine {
                     eff_ts_ms,
                     &req.account,
                     &req.positions,
-                    &alphas,
+                    &combined_alphas,
                     &guard.store,
                     &regime,
                     &guard.genome,
                 );
-                let candidates = rank_entry_candidates_at(
+                let candidates = rank_entry_candidates_with_dynamic(
                     &alphas,
                     &req.quotes,
+                    &rank_dyn_specs,
+                    &rank_dyn_alphas,
+                    &req.dynamic_quotes,
                     &req.intel,
                     &regime,
                     &guard.bandit,
@@ -2109,7 +2402,7 @@ fn evaluate_order_check(
             let Some(spec) = find_instrument(&ord.inst_id) else {
                 return rejected_sizing_plan(
                     "UNWHITELISTED_INSTRUMENT",
-                    format!("Instrument '{}' is not in the 24 whitelisted swaps", ord.inst_id),
+                    format!("Instrument '{}' is not in the core or registered dynamic swaps", ord.inst_id),
                 );
             };
             let Some(side) = Side::from_str(&ord.side) else {
@@ -2118,7 +2411,15 @@ fn evaluate_order_check(
                     format!("Invalid side '{}': expected long or short", ord.side),
                 );
             };
-            let Some(ref quote) = req.quotes[spec.idx] else {
+            let quote_opt: Option<&LiveQuote> = if spec.idx < NUM_ACTIVE_SWAPS {
+                req.quotes[spec.idx].as_ref()
+            } else {
+                req.dynamic_quotes
+                    .iter()
+                    .find(|(id, _)| id == spec.inst_id)
+                    .map(|(_, q)| q)
+            };
+            let Some(quote) = quote_opt else {
                 return rejected_sizing_plan(
                     "MISSING_LIVE_QUOTE",
                     format!("No live quote or bar price available for {}", spec.inst_id),
@@ -2240,6 +2541,7 @@ mod tests {
 
     #[test]
     fn test_redteam_148_unstamped_and_future_intel_scrubbed_under_cutoff_and_outcome_updates_shadow() {
+        let _registry = crate::types::DYNAMIC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let tmp_dir = std::env::temp_dir().join(format!("v10_rpc_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         let state_dir = tmp_dir.join("state");
@@ -2292,6 +2594,167 @@ mod tests {
             "unstamped intel leaked into historical cutoffTsMs scan!"
         );
 
+        // 3) Dynamic linear USDT-SWAP (`SPCX-USDT-SWAP`) registers, passes `check_order`, and gets 1s trailing SL (`MOVE_SL`),
+        //    while 3x leveraged ETF (`SOXL-USDT-SWAP`) is rejected at registry & pre-check!
+        let spec = r#"{"instId":"SPCX-USDT-SWAP","base":"SPCX","group":"US_EQUITY",
+            "cluster":"MEGA_TECH","isCryptoBeta":false,"ctVal":1.0,"lotSz":0.01,"minSz":0.01,
+            "tickSz":0.01,"maxLever":5,"active":true,"vol24hUsd":800000,"spreadBps":2.5}"#;
+        let dyn_order_line = r#"{"cmd":"check_order","nowMs":1760000000000,
+            "account":{"totalEqUsd":1000,"availUsdtUsd":1000},
+            "quotes":{"SPCX-USDT-SWAP":{"bid1":157.60,"ask1":157.64,"markPx":157.62,
+                "lastPx":157.62,"open24h":150.0,"tsMs":1760000000000}},
+            "order":{"action":"OPEN","instId":"SPCX-USDT-SWAP","side":"long",
+                "slPx":152.90,"riskPct":0.020,"maxLever":5}}"#;
+        let inline = dyn_order_line.replace(r#""account":"#, &format!(r#""dynamicInstruments":[{spec}],"account":"#));
+        let blocked = parse_json(&engine.handle_json_line(&inline)).unwrap();
+        assert!(!blocked.get("orderPlan").unwrap().get_bool("allowed", true));
+        let now = now_epoch_ms();
+        let soxl = spec.replace("SPCX", "SOXL");
+        let snapshot = format!(r#"{{"updatedAtMs":{now},"catalogUpdatedAtMs":{now},
+            "instruments":[{spec},{soxl}]}}"#);
+        fs::write(&engine.cfg.dynamic_instruments_path, snapshot).unwrap();
+        let r_spcx = parse_json(&engine.handle_json_line(dyn_order_line)).unwrap();
+        let plan_spcx = r_spcx.get("orderPlan").unwrap();
+        assert_eq!(
+            plan_spcx.get_bool("allowed", false),
+            true,
+            "SPCX dynamic orderPlan must be allowed: {:?}",
+            plan_spcx
+        );
+        assert_eq!(plan_spcx.get_i64("leverage", 0), 5);
+
+        let soxl_order_line = r#"{"cmd":"check_order","nowMs":1760000000000,"account":{"totalEqUsd":1000,"availUsdtUsd":1000},"quotes":{"SOXL-USDT-SWAP":{"bid1":40.0,"ask1":40.02,"markPx":40.01,"lastPx":40.01,"open24h":38.0,"tsMs":1760000000000}},"order":{"action":"OPEN","instId":"SOXL-USDT-SWAP","side":"long","slPx":38.80,"riskPct":0.020,"maxLever":5}}"#;
+        let r_soxl = parse_json(&engine.handle_json_line(soxl_order_line)).unwrap();
+        assert_eq!(
+            r_soxl.get("orderPlan").unwrap().get_bool("allowed", true),
+            false,
+            "3x leveraged ETF SOXL must remain blocked"
+        );
+
+        // Missing pool blocks new entries immediately, but reducing an existing position still works.
+        fs::remove_file(&engine.cfg.dynamic_instruments_path).unwrap();
+        let blocked = parse_json(&engine.handle_json_line(&dyn_order_line)).unwrap();
+        assert!(!blocked.get("orderPlan").unwrap().get_bool("allowed", true));
+        let spcx_trail_scan = r#"{"cmd":"scan","nowMs":1760007200000,"account":{"totalEqUsd":1020,"availUsdtUsd":900},"positions":[{"instId":"SPCX-USDT-SWAP","side":"long","contracts":4.0,"entryPx":153.0,"markPx":160.0,"currentSlPx":148.0,"initialRiskDistPx":5.0,"bestPx":160.0,"slCoveredContracts":4.0,"slAlgoId":"a1","openedAtMs":1760000000000,"profile":"RUNNER_PURE","leverage":5,"marginUsd":122.4}],"quotes":{"SPCX-USDT-SWAP":{"bid1":159.98,"ask1":160.02,"markPx":160.0,"lastPx":160.0,"open24h":150.0,"tsMs":1760007200000}}}"#;
+        let r_trail = parse_json(&engine.handle_json_line(spcx_trail_scan)).unwrap();
+        let exits = r_trail.get("exitActions").and_then(|v| v.as_arr()).unwrap();
+        assert!(
+            exits
+                .iter()
+                .any(|e| e.get_str("instId") == Some("SPCX-USDT-SWAP")
+                    && e.get_str("kind") == Some("MOVE_SL")),
+            "SPCX dynamic position must receive 1s MOVE_SL profit lock: {:?}",
+            exits
+        );
+
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn dynamic_entries_require_verified_specs_and_fresh_liquidity() {
+        use crate::types::is_entry_eligible;
+        let _registry = crate::types::DYNAMIC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let path = std::env::temp_dir().join(format!("v10_snapshot_{}.json", std::process::id()));
+        let spec = r#"{"instId":"POOLTEST-USDT-SWAP","base":"POOLTEST","group":"CRYPTO",
+            "cluster":"CRYPTO_MAJOR","isCryptoBeta":true,"ctVal":1,"lotSz":1,"minSz":1,
+            "tickSz":0.01,"maxLever":5,"active":true,"vol24hUsd":750000,"spreadBps":15}"#;
+        for field in ["ctVal", "lotSz", "minSz", "tickSz", "group", "cluster", "isCryptoBeta", "maxLever"] {
+            let mut missing = parse_json(spec).unwrap();
+            if let JsonVal::Obj(ref mut fields) = missing {
+                fields.remove(field);
+            }
+            assert!(register_snapshot_spec(&missing).is_none(), "{field} is mandatory");
+        }
+        for malformed in [
+            spec.replace("POOLTEST-USDT-SWAP", "SOXL-USDT-SWAP"),
+            spec.replace("POOLTEST", "../POOLTEST"),
+            spec.replace(r#""ctVal":1"#, r#""ctVal":0"#),
+            spec.replace(r#""maxLever":5"#, r#""maxLever":0"#),
+            spec.replace(r#""isCryptoBeta":true"#, r#""isCryptoBeta":false"#),
+        ] {
+            assert!(register_snapshot_spec(&parse_json(&malformed).unwrap()).is_none());
+        }
+        let now = now_epoch_ms();
+        let load = |item: &str, pool: i64, catalog: i64| {
+            let snapshot = format!(r#"{{"updatedAtMs":{pool},"catalogUpdatedAtMs":{catalog},
+                "instruments":[{item}]}}"#);
+            fs::write(&path, snapshot).unwrap();
+            load_dynamic_instruments_from_path(&path);
+        };
+        load(spec, now, now);
+        let sp = find_instrument("POOLTEST-USDT-SWAP").unwrap();
+        assert!(is_entry_eligible(sp));
+        for (item, pool, catalog) in [
+            (spec.replace("750000", "749999"), now, now),
+            (spec.replace("15}", "15.1}"), now, now),
+            (spec.replace(r#""active":true"#, r#""active":false"#), now, now),
+            (spec.to_string(), now - 1, now),
+            (spec.to_string(), now - DYNAMIC_POOL_TTL_MS - 1, now - DYNAMIC_POOL_TTL_MS - 1),
+            (spec.to_string(), now, now - DYNAMIC_CATALOG_TTL_MS - 1),
+            (spec.to_string(), now + 10_000, now),
+            (format!("{spec},{spec}"), now, now),
+            ((0..=MAX_DYNAMIC_ENTRIES).map(|n| if n == 0 {
+                spec.to_string()
+            } else {
+                spec.replace("POOLTEST", &format!("POOLTEST{n}"))
+            }).collect::<Vec<_>>().join(","), now, now),
+            (String::new(), now, now),
+        ] {
+            load(spec, now, now);
+            assert!(is_entry_eligible(sp));
+            load(&item, pool, catalog);
+            assert!(!is_entry_eligible(sp));
+            assert_eq!(find_instrument("POOLTEST-USDT-SWAP"), Some(sp));
+        }
+        // Expiry must be rechecked even when the file itself has not changed.
+        replace_active_dynamic_ids(vec![sp.inst_id], now - 1);
+        assert!(!is_entry_eligible(sp));
+        load(spec, now, now);
+        fs::write(&path, "{").unwrap();
+        load_dynamic_instruments_from_path(&path);
+        assert!(!is_entry_eligible(sp));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dynamic_exit_atr_uses_registry_slot_across_missing_history_and_demotion() {
+        use crate::types::BarRecord;
+        let _registry = crate::types::DYNAMIC_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = std::env::temp_dir().join(format!("v10_sparse_exit_{}", std::process::id()));
+        let cfg = RpcConfig::new(
+            tmp.join("bars"), tmp.join("state"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripts/immutable_floors.mjs"), None,
+        );
+        let engine = KernelEngine::new_light(cfg);
+        let mut store = empty_market_store();
+        // A has no bars. B is a held but no-longer-active instrument. C has 4x B's ATR.
+        for (base, range) in [("GAPA", 0.0), ("GAPB", 1.0), ("GAPC", 4.0)] {
+            let spec = register_dynamic_instrument(
+                &format!("{base}-USDT-SWAP"), base, AssetGroup::Crypto, ClusterId::CryptoMajor,
+                true, 1.0, 0.01, 0.01, 0.01, 5,
+            ).unwrap();
+            store.bars_1h.resize_with(spec.idx + 1, BarSeries::default);
+            if range > 0.0 {
+                let bars: Vec<_> = (0..80).map(|i| BarRecord {
+                    ts_ms: 1_759_600_000_000 + i * 3_600_000,
+                    open: 100.0, close: 100.0, high: 100.0 + range, low: 100.0 - range,
+                    vol: 10.0, ..Default::default()
+                }).collect();
+                store.bars_1h[spec.idx] = BarSeries::from_records(3_600_000, &bars);
+            }
+        }
+        engine.state.write().unwrap().store = Arc::new(store);
+        let req = r#"{"cmd":"scan","nowMs":1760000000000,
+            "account":{"totalEqUsd":1000,"availUsdtUsd":950},
+            "positions":[{"instId":"GAPB-USDT-SWAP","side":"long","contracts":1,
+            "entryPx":100,"markPx":120,"currentSlPx":96,"initialRiskDistPx":4,"bestPx":120,
+            "slCoveredContracts":1,"slAlgoId":"a1","openedAtMs":1759999000000}]}"#;
+        let response = parse_json(&engine.handle_json_line(req)).unwrap();
+        let exits = response.get("exitActions").and_then(JsonVal::as_arr).unwrap();
+        let b = exits.iter().find(|x| x.get_str("instId") == Some("GAPB-USDT-SWAP")).unwrap();
+        assert_eq!(b.get_str("kind"), Some("MOVE_SL"));
+        // 120 - 1.65 * ATR(2) = 116.70. A packed array would use C's ATR(8).
+        assert!((b.get_f64("targetSlPx", 0.0) - 116.7).abs() < 0.011, "{b:?}");
+        let _ = fs::remove_dir_all(tmp);
     }
 }

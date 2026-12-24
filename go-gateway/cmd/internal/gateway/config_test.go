@@ -79,3 +79,17 @@ func TestExecutionTargetBindsLiveProfileAndUID(t *testing.T) {
 		t.Fatal("paused must not have a writable target")
 	}
 }
+
+func TestExecutionTargetRequiresMatchingDynamicPolicy(t *testing.T) {
+	var cfg contracts.V9Config
+	cfg.Account.UID = "123456"
+	for _, mode := range []string{"sim", "live"} {
+		cfg.Autonomous.ExecutionMode = mode
+		cfg.Autonomous.AllowDynamicEntries = false
+		disabled := ExecutionTarget(&cfg)
+		cfg.Autonomous.AllowDynamicEntries = true
+		if disabled == "" || disabled == ExecutionTarget(&cfg) {
+			t.Fatalf("%s accepted a changed dynamic entry policy", mode)
+		}
+	}
+}

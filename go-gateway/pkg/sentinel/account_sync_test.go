@@ -48,7 +48,7 @@ func serveSyncTestKernel(t *testing.T, socket string) *atomic.Int32 {
 }
 
 func TestAccountSyncFailurePausesEntriesUntilReconciled(t *testing.T) {
-	for _, stage := range []string{"before_scan", "after_stop_update"} {
+	for _, stage := range []string{"before_scan", "after_stop_update", "unresolved_order"} {
 		t.Run(stage, func(t *testing.T) {
 			// A short directory avoids the macOS Unix socket path limit.
 			root, err := os.MkdirTemp("/tmp", "v10sync-")
@@ -85,6 +85,23 @@ func TestAccountSyncFailurePausesEntriesUntilReconciled(t *testing.T) {
 			step(true)
 			if checks.Load() != 1 {
 				t.Fatal("healthy account should allow entry evaluation")
+			}
+
+			if stage == "unresolved_order" {
+				if err := p.led.MarkLostReply("open", "BTC-USDT-SWAP"); err != nil {
+					t.Fatal(err)
+				}
+				cfg.Autonomous.AutoExecuteSlRatchets = true
+				for _, force := range []bool{false, true} {
+					acct, positions := step(force)
+					if !acct.PauseEntries || checks.Load() != 1 || len(positions) != 1 || positions[0].CurrentSlPx != 2940 {
+						t.Fatal("unresolved order must suppress entries across successful reconciliations and allow tighter stops")
+					}
+				}
+				if okx.CliCallCount() != 0 {
+					t.Fatal("simulation attempted to use the exchange CLI")
+				}
+				return
 			}
 
 			// A directory in place of the ledger file causes Reconcile to fail even as root.
